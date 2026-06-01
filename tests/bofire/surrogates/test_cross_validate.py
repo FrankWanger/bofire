@@ -12,6 +12,62 @@ from bofire.data_models.features.api import (
     ContinuousOutput,
 )
 from bofire.data_models.surrogates.api import SingleTaskGPSurrogate
+from bofire.surrogates.diagnostics import CvResults
+
+
+@pytest.mark.parametrize("n_runs", [5, 1, -1])
+def test_model_cross_validate_n_runs(n_runs):
+    inputs = Inputs(
+        features=[
+            ContinuousInput(
+                key=f"x_{i + 1}",
+                bounds=(-4, 4),
+            )
+            for i in range(2)
+        ],
+    )
+    outputs = Outputs(features=[ContinuousOutput(key="y")])
+    experiments = inputs.sample(n=100)
+    experiments.eval(
+        "y=((x_1**2 + x_2 - 11)**2+(x_1 + x_2**2 -7)**2)",
+        inplace=True,
+        engine="python",
+    )
+    experiments["valid_y"] = 1
+    experiments = experiments.sample(10)
+    model = SingleTaskGPSurrogate(
+        inputs=inputs,
+        outputs=outputs,
+    )
+    model = surrogates.map(model)
+
+    if n_runs == -1:
+        with pytest.raises(ValueError, match="n_runs must be at least 1."):
+            model.cross_validate(experiments, n_runs=n_runs)
+    elif n_runs == 1:
+        train_cv, test_cv, _ = model.cross_validate(experiments, n_runs=n_runs)
+        assert isinstance(train_cv, CvResults)
+        assert isinstance(test_cv, CvResults)
+    else:
+        # test LOOCV warning
+        with pytest.warns(
+            UserWarning,
+            match="n_runs > 1 has no benefit",
+        ):
+            train_cv, test_cv, _ = model.cross_validate(
+                experiments, folds=-1, n_runs=n_runs
+            )
+
+        # now test the number of runs returned in correct format
+        train_cv, test_cv, _ = model.cross_validate(experiments, folds=3, n_runs=n_runs)
+        assert isinstance(train_cv, list)
+        for train_cv_result in train_cv:
+            assert isinstance(train_cv_result, CvResults)
+        assert isinstance(test_cv, list)
+        for test_cv_result in test_cv:
+            assert isinstance(test_cv_result, CvResults)
+        assert len(train_cv) == n_runs
+        assert len(test_cv) == n_runs
 
 
 @pytest.mark.parametrize("folds", [5, 3, 10, -1])
@@ -203,6 +259,19 @@ def test_model_cross_validate_hooks():
     assert hook_results["hook1"] == [(8, 2), (8, 2), (8, 2), (8, 2), (8, 2)]
     assert len(hook_results["hook2"]) == 5
     assert hook_results["hook2"] == [(8, 2), (8, 2), (8, 2), (8, 2), (8, 2)]
+    # now test if hooks work with n_runs > 1
+    _, _, run_hook_results = model.cross_validate(
+        experiments,
+        folds=5,
+        hooks={"hook1": hook1},
+        n_runs=3,
+    )
+    assert isinstance(run_hook_results, list)
+    assert len(run_hook_results) == 3
+    for run_hook_result in run_hook_results:
+        assert len(run_hook_result.keys()) == 1
+        assert len(run_hook_result["hook1"]) == 5
+        assert run_hook_result["hook1"] == [(8, 2), (8, 2), (8, 2), (8, 2), (8, 2)]
 
 
 @pytest.mark.parametrize("folds", [-2, 0, 1])

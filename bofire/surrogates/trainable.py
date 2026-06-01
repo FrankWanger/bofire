@@ -5,6 +5,7 @@ from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import GroupShuffleSplit, KFold, StratifiedKFold
+from tqdm import tqdm
 
 from bofire.data_models.domain.api import Domain
 from bofire.data_models.domain.features import Inputs, Outputs
@@ -98,6 +99,7 @@ class TrainableSurrogate(ABC):
         random_state: Optional[int] = None,
         stratified_feature: Optional[str] = None,
         group_split_column: Optional[str] = None,
+        n_runs: Optional[int] = 1,
         hooks: Optional[
             Dict[
                 str,
@@ -133,6 +135,7 @@ class TrainableSurrogate(ABC):
                 training and testing sets. This is useful in scenarios where data points are related or dependent on each
                 other, and splitting them into different sets would violate the assumption of independence. The number of
                 unique groups must be greater than or equal to the number of folds. Defaults to None.
+            n_runs (int, optional): Number of times the CV should be repeated with different random splits. Defaults to 1.
             hooks (Dict[str, Callable[[Model, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame], Any]], optional):
                 Dictionary of callable hooks that are called within the CV loop. The callable retrieves the current trained
                 modeld and the current CV folds in the following order: X_train, y_train, X_test, y_test. Defaults to {}.
@@ -144,6 +147,41 @@ class TrainableSurrogate(ABC):
                 second CvResults object the test data, dictionary object holds the return values of the applied hooks.
 
         """
+        if n_runs < 1:
+            raise ValueError("n_runs must be at least 1.")
+        if n_runs > 1:
+            pbar = tqdm(range(n_runs))
+            if folds == -1 or folds == len(experiments):
+                warnings.warn(
+                    "n_runs > 1 has no benefit when LOOCV is performed (folds is currently set to -1 or equal to the number of experiments).",
+                )
+            run_train_results = []
+            run_test_results = []
+            run_hook_results = []
+            for run in pbar:
+                run_train_result, run_test_result, run_hook_result = (
+                    self.cross_validate(
+                        experiments=experiments,
+                        folds=folds,
+                        include_X=include_X,
+                        include_labcodes=include_labcodes,
+                        aggregate=aggregate,
+                        aggregate_prec=aggregate_prec,
+                        random_state=random_state + run
+                        if random_state is not None
+                        else None,
+                        stratified_feature=stratified_feature,
+                        group_split_column=group_split_column,
+                        n_runs=1,
+                        hooks=hooks,
+                        hook_kwargs=hook_kwargs,
+                    )
+                )
+                run_train_results.append(run_train_result)
+                run_test_results.append(run_test_result)
+                run_hook_results.append(run_hook_result)
+            return run_train_results, run_test_results, run_hook_results
+
         if include_labcodes and "labcode" not in experiments.columns:
             raise ValueError("No labcodes available for the provided experiments.")
 
