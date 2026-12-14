@@ -1,7 +1,6 @@
 from typing import List
 from unittest import mock
 
-import numpy as np
 import pandas as pd
 import pytest
 from _pytest.fixtures import fixture
@@ -13,16 +12,13 @@ from bofire.data_models.constraints.api import (
     LinearInequalityConstraint,
     NChooseKConstraint,
 )
-from bofire.data_models.domain.api import Domain, Outputs
+from bofire.data_models.domain.api import Domain
 from bofire.data_models.features.api import (
     CategoricalInput,
     ContinuousInput,
     ContinuousOutput,
 )
 from bofire.data_models.objectives.api import TargetObjective
-from bofire.data_models.outlier_detection.api import OutlierDetections
-from bofire.data_models.outlier_detection.outlier_detection import IterativeTrimming
-from bofire.data_models.surrogates.api import SingleTaskGPSurrogate
 from bofire.strategies.strategy import Strategy
 from tests.bofire.data_models.domain.test_domain_validators import (
     generate_candidates,
@@ -68,7 +64,7 @@ of3 = ContinuousOutput(key="of3", objective=None)
 
 of4 = ContinuousOutput(
     key="of4",
-    objective=TargetObjective(w=1, target_value=5.0, tolerance=1.0, steepness=0.5),
+    objective=TargetObjective(target_value=5.0, tolerance=1.0, steepness=0.5),
 )
 
 c1 = LinearEqualityConstraint(
@@ -371,49 +367,6 @@ def test_strategy_tell_replace(
         assert len(strategy.experiments) == expected_len
 
 
-@pytest.mark.parametrize(
-    "domain",
-    [domain],
-)
-def test_strategy_tell_outliers(
-    domain: Domain,
-):
-    experiments = generate_experiments(domain=domain, row_count=200)
-    outlier_detectors = []
-    for i, key in enumerate(domain.outputs.get_keys()):
-        experiments.loc[:59, key] = experiments.loc[:59, key] + np.random.randn(60) * 1
-        outlier_detectors.append(
-            IterativeTrimming(
-                base_gp=SingleTaskGPSurrogate(
-                    inputs=domain.inputs,
-                    outputs=Outputs(features=[domain.outputs[i]]),
-                ),
-            ),
-        )
-    experiments = domain.validate_experiments(experiments=experiments)
-    experiments1 = experiments.copy()
-    strategy = dummy.DummyBotorchPredictiveStrategy(
-        data_model=dummy.DummyStrategyDataModel(
-            domain=domain,
-            outlier_detection_specs=OutlierDetections(detectors=outlier_detectors),
-        ),
-    )
-    strategy1 = dummy.DummyBotorchPredictiveStrategy(
-        data_model=dummy.DummyStrategyDataModel(
-            domain=domain,
-        ),
-    )
-    strategy.tell(experiments=experiments)
-    assert_frame_equal(
-        experiments1,
-        experiments,
-    )  # test that experiments don't get changed outside detect_outliers
-    strategy1.tell(experiments=experiments)
-    assert str(strategy.model.state_dict()) != str(
-        strategy1.model.state_dict(),
-    )  # test if two fitted surrogates are different
-
-
 @pytest.mark.parametrize("domain, experiments", [(domain, e) for e in [e3, e4]])
 def test_strategy_ask_invalid_candidate_count(
     domain: Domain,
@@ -424,7 +377,7 @@ def test_strategy_ask_invalid_candidate_count(
     )
     strategy.tell(experiments)
 
-    def test_ask(self: Strategy, candidate_count: int):
+    def test_ask(self: Strategy, candidate_count: int, progress_callback=None):
         candidates = generate_candidates(self.domain, candidate_count)[:-1]
         return candidates
 
@@ -443,7 +396,7 @@ def test_strategy_ask_valid(
     )
     strategy.tell(experiments)
 
-    def test_ask(self: Strategy, candidate_count: int):
+    def test_ask(self: Strategy, candidate_count: int, progress_callback=None):
         candidates = generate_candidates(self.domain, candidate_count)
         return candidates
 
@@ -484,7 +437,7 @@ def test_predictive_strategy_ask_valid(
     )
     strategy.tell(experiments)
 
-    def test_ask(self: Strategy, candidate_count: int):
+    def test_ask(self: Strategy, candidate_count: int, progress_callback=None):
         candidates = generate_candidates(self.domain, candidate_count)
         return candidates[domain.inputs.get_keys()]
 

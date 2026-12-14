@@ -13,6 +13,7 @@ from bofire.data_models.kernels.categorical import (
 )
 from bofire.data_models.kernels.conditional import WedgeKernel
 from bofire.data_models.kernels.continuous import (
+    AdditiveMapSaasKernel,
     ContinuousKernel,
     InfiniteWidthBNNKernel,
     LinearKernel,
@@ -28,7 +29,7 @@ from bofire.data_models.kernels.kernel import (
     Kernel,
 )
 from bofire.data_models.kernels.molecular import MolecularKernel, TanimotoKernel
-from bofire.data_models.kernels.shape import WassersteinKernel
+from bofire.data_models.kernels.shape import ExactWassersteinKernel, WassersteinKernel
 from bofire.data_models.unions import tagged_union
 
 
@@ -38,6 +39,7 @@ _CONTINUOUS_KERNEL_TYPES: list[type[ContinuousKernel]] = [
     PolynomialKernel,
     RBFKernel,
     SphericalLinearKernel,
+    AdditiveMapSaasKernel,
     InfiniteWidthBNNKernel,
 ]
 
@@ -67,8 +69,10 @@ _KERNEL_TYPES: list[type[Kernel]] = [
     RBFKernel,
     SphericalLinearKernel,
     TanimotoKernel,
+    AdditiveMapSaasKernel,
     InfiniteWidthBNNKernel,
     WassersteinKernel,
+    ExactWassersteinKernel,
     WedgeKernel,
     DownsamplingKernel,
 ]

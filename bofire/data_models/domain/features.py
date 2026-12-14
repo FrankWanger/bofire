@@ -4,9 +4,7 @@ import functools
 import itertools
 import operator
 import re
-import warnings
 from collections.abc import Iterator, Sequence
-from enum import Enum
 from typing import (
     Dict,
     Generic,
@@ -20,39 +18,35 @@ from typing import (
     cast,
 )
 
-import numpy as np
 import pandas as pd
-from pydantic import Field, create_model, field_validator, validate_call
-from scipy.stats.qmc import LatinHypercube, Sobol
+from pydantic import Field, PositiveInt, create_model, field_validator, validate_call
 from typing_extensions import Self
 
 from bofire.data_models.base import BaseModel
-from bofire.data_models.enum import CategoricalEncodingEnum, SamplingMethodEnum
+from bofire.data_models.encodings.encoding import CategoricalEncoding
 from bofire.data_models.features.api import (
     AnyEngineeredFeature,
     AnyFeature,
     AnyInput,
     AnyOutput,
-    CategoricalDescriptorInput,
     CategoricalInput,
-    CategoricalMolecularInput,
     CategoricalOutput,
     CategoricalTaskInput,
     ContinuousInput,
     ContinuousOutput,
     DiscreteInput,
+    EngineeredFeature,
     Feature,
     Input,
     Output,
 )
-from bofire.data_models.features.feature import get_encoded_name
 from bofire.data_models.filters import filter_by_attribute, filter_by_class
-from bofire.data_models.molfeatures.api import MolFeatures
 from bofire.data_models.objectives.api import (
     AbstractObjective,
     ConstrainedCategoricalObjective,
     Objective,
 )
+from bofire.data_models.samplers.api import AnySampler, UniformSampler
 from bofire.data_models.types import InputTransformSpecs
 from bofire.data_models.unions import to_list
 
@@ -62,15 +56,12 @@ FeatureSequence = Sequence[F]
 
 
 class _BaseFeatures(BaseModel, Generic[F]):
-    """Container of features, both input and output features are allowed.
-
-    Attributes:
-        features: list of the features.
-
-    """
+    """Container of features, both input and output features are allowed."""
 
     type: Literal["Features"] = "Features"
-    features: FeatureSequence = Field(default_factory=list)
+    features: FeatureSequence = Field(
+        default=[], description="Sequence of features with unique keys."
+    )
 
     @field_validator("features")
     @classmethod
@@ -115,7 +106,10 @@ class _BaseFeatures(BaseModel, Generic[F]):
             return is_feats_of_type(feats, Outputs, Output)
 
         def is_engineeredfeats(feats):
-            return is_feats_of_type(feats, EngineeredFeatures, AnyEngineeredFeature)
+            # Filter on the base class, mirroring ``is_infeats``/``is_outfeats``.
+            # The ``AnyEngineeredFeature`` union imported here is bound at
+            # import time and would not see registered feature types.
+            return is_feats_of_type(feats, EngineeredFeatures, EngineeredFeature)
 
         if is_infeats(self) and is_infeats(other):
             return Inputs(features=cast(Tuple[AnyInput, ...], new_feature_seq))
@@ -178,9 +172,7 @@ class _BaseFeatures(BaseModel, Generic[F]):
 
     def get(
         self,
-        includes: Union[
-            Type, List[Type], None
-        ] = AnyFeature,  # ty: ignore[invalid-parameter-default]
+        includes: Union[Type, List[Type], None] = Feature,
         excludes: Union[Type, List[Type], None] = None,
         exact: bool = False,
     ) -> Self:
@@ -188,7 +180,8 @@ class _BaseFeatures(BaseModel, Generic[F]):
 
         Args:
             includes: All features in this container that are instances of an
-                include are returned. If None, the include filter is not active.
+                include are returned. Defaults to the ``Feature`` base class,
+                i.e. everything. If None, the include filter is not active.
             excludes: All features in this container that are not instances of
                 an exclude are returned. If None, the exclude filter is not active.
             exact: Boolean to distinguish if only the exact class listed in
@@ -212,9 +205,7 @@ class _BaseFeatures(BaseModel, Generic[F]):
 
     def get_keys(
         self,
-        includes: Union[
-            Type, List[Type], None
-        ] = AnyFeature,  # ty: ignore[invalid-parameter-default]
+        includes: Union[Type, List[Type], None] = Feature,
         excludes: Union[Type, List[Type], None] = None,
         exact: bool = False,
     ) -> List[str]:
@@ -222,7 +213,8 @@ class _BaseFeatures(BaseModel, Generic[F]):
 
         Args:
             includes: All features in this container that are instances of an
-                include are returned. If None, the include filter is not active.
+                include are returned. Defaults to the ``Feature`` base class,
+                i.e. everything. If None, the include filter is not active.
             excludes: All features in this container that are not instances of
                 an exclude are returned. If None, the exclude filter is not active.
             exact: Boolean to distinguish if only the exact class listed in
@@ -256,27 +248,25 @@ class _BaseFeatures(BaseModel, Generic[F]):
 
 
 class Features(_BaseFeatures[AnyFeature]):
-    pass
+    """Container of features of any kind, input and output alike."""
 
 
 class EngineeredFeatures(_BaseFeatures[AnyEngineeredFeature]):
-    """Container of engineered (input) features, only engineered features
-    are allowed.
-
-    Engineered features can be used in surrogate models to enhance the
-    learning capabilities.
-
-    Attributes:
-        features: list of the engineered features.
-    """
+    """Container of engineered features: quantities derived from the inputs that a
+    surrogate sees as further inputs."""
 
     type: Literal["EngineeredFeatures"] = "EngineeredFeatures"
 
-    def get_features2idx(self, offset: int = 0) -> Dict[str, Tuple[int, ...]]:
+    def get_features2idx(
+        self, inputs: Inputs, offset: int = 0
+    ) -> Dict[str, Tuple[int, ...]]:
         """Get a dictionary that maps feature names to indices (used for surrogate
         building).
 
         Args:
+            inputs: The original input features the engineered features are built from;
+                each feature's width is resolved against them (see
+                :meth:`EngineeredFeature.get_names`).
             offset: Offset for computing the indices. Defaults to 0.
 
         Returns:
@@ -285,27 +275,30 @@ class EngineeredFeatures(_BaseFeatures[AnyEngineeredFeature]):
         features2idx = {}
         counter = offset
         for feat in self.get():
+            width = len(feat.get_names(inputs))
             features2idx[feat.key] = tuple(
-                out_idx + counter for out_idx in range(feat.n_transformed_inputs)
+                out_idx + counter for out_idx in range(width)
             )
-            counter += feat.n_transformed_inputs
+            counter += width
         return features2idx
 
     def get_feature_indices(
         self,
+        inputs: Inputs,
         offset: int,
         feature_keys: List[str],
     ) -> List[int]:
         """Get the indices of the specified feature keys.
 
         Args:
+            inputs: The original input features (see :meth:`get_features2idx`).
             offset: Offset for computing the indices.
             feature_keys: List of feature keys to get the indices for.
 
         Returns:
             List of indices for the specified feature keys.
         """
-        features2idx = self.get_features2idx(offset)
+        features2idx = self.get_features2idx(inputs, offset)
         return sorted(
             itertools.chain.from_iterable(
                 [features2idx[feat] for feat in feature_keys]
@@ -322,26 +315,23 @@ class EngineeredFeatures(_BaseFeatures[AnyEngineeredFeature]):
         for feat in self.get():
             feat.validate_features(inputs)
 
-    @property
-    def n_transformed_inputs(self) -> int:
-        """Get the total number of number of created engineered features.
+    def transformed_width(self, inputs: Inputs) -> int:
+        """Get the total number of columns created by the engineered features.
 
-        There could be multiple created engineered features per engineered
-        feature (example: `WeightedSumFeature`).
+        There could be multiple created columns per engineered feature (example:
+        `WeightedSumFeature`).
+
+        Args:
+            inputs: The original input features (see :meth:`get_features2idx`).
 
         Returns:
-            int: Total number of created engineered features.
+            int: Total number of created columns.
         """
-        return sum(feat.n_transformed_inputs for feat in self.get())
+        return sum(len(feat.get_names(inputs)) for feat in self.get())
 
 
 class Inputs(_BaseFeatures[AnyInput]):
-    """Container of input features, only input features are allowed.
-
-    Attributes:
-        features (List(Inputs)): list of the features.
-
-    """
+    """Container of input features."""
 
     type: Literal["Inputs"] = "Inputs"
 
@@ -383,21 +373,16 @@ class Inputs(_BaseFeatures[AnyInput]):
     @validate_call
     def sample(
         self,
-        n: int = 1,
-        method: SamplingMethodEnum = SamplingMethodEnum.UNIFORM,
+        n: PositiveInt = 1,
+        sampler: AnySampler = UniformSampler(),  # noqa: B008 (samplers are frozen)
         seed: Optional[int] = None,
-        sampler_kwargs: Optional[Dict] = None,
     ) -> pd.DataFrame:
-        """Draw sobol samples
+        """Draws samples of the inputs; fixed inputs keep their value.
 
         Args:
-            n (int, optional): Number of samples, has to be larger than 0.
-                Defaults to 1.
-            method (SamplingMethodEnum, optional): Method to use, implemented
-                methods are `UNIFORM`, `SOBOL` and `LHS`. Defaults to `UNIFORM`.
-            reference_value
-            seed (int, optional): random seed. Defaults to None.
-            sampler_kwargs (Dict, optional): Additional arguments for the sampler. Defaults to None.
+            n: Number of samples.
+            sampler: How the samples are spread, e.g. `SobolSampler()`.
+            seed: Seed for reproducible samples; random if not provided.
 
         Returns:
             pd.DataFrame: Dataframe containing the samples.
@@ -405,61 +390,21 @@ class Inputs(_BaseFeatures[AnyInput]):
         """
         if len(self) == 0:
             return pd.DataFrame()
-
-        if sampler_kwargs is None:
-            sampler_kwargs = {}
-
-        if method == SamplingMethodEnum.UNIFORM:
-            # we cannot just propagate the provided seed to the sample methods
-            # as they would then sample always the same value if the bounds
-            # are the same for a feature.
-            rng = np.random.default_rng(seed=seed)
-            return self.validate_candidates(
-                pd.concat(
-                    [
-                        feat.sample(n, seed=int(rng.integers(1, 1000000)))
-                        for feat in self.get(Input)
-                    ],
-                    axis=1,
-                ),
-            )
-
         free_features = self.get_free()
-        if method == SamplingMethodEnum.SOBOL:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                X = Sobol(len(free_features), seed=seed, **sampler_kwargs).random(n)
-        else:
-            X = LatinHypercube(len(free_features), seed=seed, **sampler_kwargs).random(
-                n
+        samples = pd.DataFrame(index=range(n))
+        if len(free_features) > 0:
+            X = sampler.unit_samples(len(free_features), n, seed)
+            samples = pd.concat(
+                [
+                    pd.Series(feat.from_unit_range(X[:, i]), name=feat.key)
+                    for i, feat in enumerate(free_features)
+                ],
+                axis=1,
             )
-
-        res = []
-        for i, feat in enumerate(free_features):
-            if isinstance(feat, ContinuousInput):
-                x = feat.from_unit_range(X[:, i])
-            elif isinstance(feat, (DiscreteInput, CategoricalInput)):
-                levels = (
-                    feat.values
-                    if isinstance(feat, DiscreteInput)
-                    else feat.get_allowed_categories()
-                )
-                bins = np.linspace(0, 1, len(levels) + 1)
-                idx = np.digitize(X[:, i], bins) - 1
-                x = np.array(levels)[idx]
-            else:
-                raise ValueError(
-                    f"Unknown input feature with key {feat.key} of type {feat.type}",
-                )
-            res.append(pd.Series(x, name=feat.key))
-
-        samples = pd.concat(res, axis=1)
-
         for feat in self.get_fixed():
             val = feat.fixed_value()
             assert val is not None
             samples[feat.key] = val[0]
-
         return self.validate_candidates(samples)[self.get_keys(Input)]
 
     def validate_candidates(self, candidates: pd.DataFrame) -> pd.DataFrame:
@@ -569,6 +514,7 @@ class Inputs(_BaseFeatures[AnyInput]):
         exclude: Union[
             Type, List[Type]
         ] = None,  # ty: ignore[invalid-parameter-default]
+        include_semicontinuous: bool = True,
     ) -> list[tuple[tuple[str, float] | tuple[str, str], ...]]:
         """Get a list of tuples pairing the feature keys with a list of valid categories
 
@@ -576,6 +522,16 @@ class Inputs(_BaseFeatures[AnyInput]):
             include (Feature, optional): Features to be included. Defaults to Input.
             exclude (Feature, optional): Features to be excluded, e.g. subclasses
                 of the included features. Defaults to None.
+            include_semicontinuous (bool, optional): When True (default), each
+                semi-continuous feature (`ContinuousInput` with `allow_zero=True`
+                and a positive lower bound, un-fixed) doubles the number of
+                combinations via its on/off enumeration. When False,
+                semi-continuous features are excluded from the enumeration --
+                useful when the caller handles them via a post-optimisation
+                pruning step rather than by AF-time enumeration. Mirrors the
+                flag of the same name on
+                `get_number_of_categorical_combinations`; the two must be
+                passed the same value to stay consistent.
 
         Returns:
             List[(str, List[str])]: Returns a list of tuples pairing the feature
@@ -602,11 +558,14 @@ class Inputs(_BaseFeatures[AnyInput]):
         cat_and_discrete_values = cat_values + discrete_values
         all_combos = list(itertools.product(*cat_and_discrete_values))
 
-        conditional_conts = [
-            f
-            for f in self.get(includes=include, excludes=exclude)
-            if (isinstance(f, ContinuousInput) and f.is_semicontinuous)
-        ]
+        if include_semicontinuous:
+            conditional_conts = [
+                f
+                for f in self.get(includes=include, excludes=exclude)
+                if (isinstance(f, ContinuousInput) and f.is_semicontinuous)
+            ]
+        else:
+            conditional_conts = []
 
         conditional_values = [[(d.key, 0.0), (d.key, None)] for d in conditional_conts]
 
@@ -650,49 +609,11 @@ class Inputs(_BaseFeatures[AnyInput]):
                 features2idx[feat.key] = (counter,)
                 features2names[feat.key] = (feat.key,)
                 counter += 1
-            elif specs[feat.key] == CategoricalEncodingEnum.ONE_HOT:
-                assert isinstance(feat, CategoricalInput)
-                features2idx[feat.key] = tuple(
-                    (np.array(range(len(feat.categories))) + counter).tolist(),
-                )
-                features2names[feat.key] = tuple(
-                    [get_encoded_name(feat.key, c) for c in feat.categories],
-                )
-                counter += len(feat.categories)
-            elif specs[feat.key] == CategoricalEncodingEnum.ORDINAL:
-                features2idx[feat.key] = (counter,)
-                features2names[feat.key] = (feat.key,)
-                counter += 1
-            elif specs[feat.key] == CategoricalEncodingEnum.DUMMY:
-                assert isinstance(feat, CategoricalInput)
-                features2idx[feat.key] = tuple(
-                    (np.array(range(len(feat.categories) - 1)) + counter).tolist(),
-                )
-                features2names[feat.key] = tuple(
-                    [get_encoded_name(feat.key, c) for c in feat.categories[1:]],
-                )
-                counter += len(feat.categories) - 1
-            elif specs[feat.key] == CategoricalEncodingEnum.DESCRIPTOR:
-                assert isinstance(feat, CategoricalDescriptorInput)
-                features2idx[feat.key] = tuple(
-                    (np.array(range(len(feat.descriptors))) + counter).tolist(),
-                )
-                features2names[feat.key] = tuple(
-                    [get_encoded_name(feat.key, d) for d in feat.descriptors],
-                )
-                counter += len(feat.descriptors)
-            elif isinstance(specs[feat.key], MolFeatures):
-                assert isinstance(feat, CategoricalMolecularInput)
-                descriptor_names = specs[
-                    feat.key
-                ].get_descriptor_names()  # ty: ignore[possibly-missing-attribute]
-                features2idx[feat.key] = tuple(
-                    (np.array(range(len(descriptor_names))) + counter).tolist(),
-                )
-                features2names[feat.key] = tuple(
-                    [get_encoded_name(feat.key, d) for d in descriptor_names],
-                )
-                counter += len(descriptor_names)
+            else:
+                names = specs[feat.key].get_names(feat)
+                features2idx[feat.key] = tuple(range(counter, counter + len(names)))
+                features2names[feat.key] = tuple(names)
+                counter += len(names)
         return features2idx, features2names
 
     def transform(
@@ -713,28 +634,17 @@ class Inputs(_BaseFeatures[AnyInput]):
             pd.DataFrame: Transformed dataframe. Only input features are included.
 
         """
-        # TODO: clean this up and move it into the individual classes
         specs = self._validate_transform_specs(specs)
         transformed = []
         for feat in self.get():
             s = experiments[feat.key]
-            if feat.key not in specs.keys():
+            spec = specs.get(feat.key)
+            if spec is None:
                 transformed.append(s)
-            elif specs[feat.key] == CategoricalEncodingEnum.ONE_HOT:
+            else:
+                # only categorical features carry an encoding
                 assert isinstance(feat, CategoricalInput)
-                transformed.append(feat.to_onehot_encoding(s))
-            elif specs[feat.key] == CategoricalEncodingEnum.ORDINAL:
-                assert isinstance(feat, CategoricalInput)
-                transformed.append(feat.to_ordinal_encoding(s))
-            elif specs[feat.key] == CategoricalEncodingEnum.DUMMY:
-                assert isinstance(feat, CategoricalInput)
-                transformed.append(feat.to_dummy_encoding(s))
-            elif specs[feat.key] == CategoricalEncodingEnum.DESCRIPTOR:
-                assert isinstance(feat, CategoricalDescriptorInput)
-                transformed.append(feat.to_descriptor_encoding(s))
-            elif isinstance(specs[feat.key], MolFeatures):
-                assert isinstance(feat, CategoricalMolecularInput)
-                transformed.append(feat.to_descriptor_encoding(specs[feat.key], s))
+                transformed.append(feat.to_encoding(spec, s))
         return pd.concat(transformed, axis=1)
 
     def inverse_transform(
@@ -756,34 +666,19 @@ class Inputs(_BaseFeatures[AnyInput]):
             pd.DataFrame: Back transformed dataframe. Only input features are included.
 
         """
-        # TODO: clean this up and move it into the individual classes
         self._validate_transform_specs(specs=specs)
         transformed = []
         for feat in self.get():
             if isinstance(feat, DiscreteInput):
                 transformed.append(feat.from_continuous(experiments))
-            elif feat.key not in specs.keys():
+                continue
+            spec = specs.get(feat.key)
+            if spec is None:
                 transformed.append(experiments[feat.key])
-            elif specs[feat.key] == CategoricalEncodingEnum.ONE_HOT:
+            else:
+                # only categorical features carry an encoding
                 assert isinstance(feat, CategoricalInput)
-                transformed.append(feat.from_onehot_encoding(experiments))
-            elif specs[feat.key] == CategoricalEncodingEnum.ORDINAL:
-                assert isinstance(feat, CategoricalInput)
-                transformed.append(
-                    feat.from_ordinal_encoding(experiments[feat.key].astype(int)),
-                )
-            elif specs[feat.key] == CategoricalEncodingEnum.DUMMY:
-                assert isinstance(feat, CategoricalInput)
-                transformed.append(feat.from_dummy_encoding(experiments))
-            elif specs[feat.key] == CategoricalEncodingEnum.DESCRIPTOR:
-                assert isinstance(feat, CategoricalDescriptorInput)
-                transformed.append(feat.from_descriptor_encoding(experiments))
-            elif isinstance(specs[feat.key], MolFeatures):
-                assert isinstance(feat, CategoricalMolecularInput)
-                transformed.append(
-                    feat.from_descriptor_encoding(specs[feat.key], experiments),
-                )
-
+                transformed.append(feat.from_encoding(spec, experiments))
         return pd.concat(transformed, axis=1)
 
     def _validate_transform_specs(
@@ -796,8 +691,8 @@ class Inputs(_BaseFeatures[AnyInput]):
             specs (InputTransformSpecs): Transform specs to be validated.
 
         """
-        # first check that the keys in the specs dict are correct also correct feature keys
-        # next check that all values are of type CategoricalEncodingEnum or MolFeatures
+        # check that keys are valid feature keys and values are encodings valid
+        # for the respective feature.
         for key, value in specs.items():
             try:
                 feat = self.get_by_key(key)
@@ -805,29 +700,13 @@ class Inputs(_BaseFeatures[AnyInput]):
                 raise ValueError(
                     f"Unknown feature with key {key} specified in transform specs.",
                 )
-            # TODO
-            # this is ugly, on the long run we have to get rid of the transform enums
-            # and replace them with classes, then the following lines collapse into just two
             assert isinstance(feat, Input)
-            enums = [t for t in feat.valid_transform_types() if isinstance(t, Enum)]
-            no_enums = [
-                t for t in feat.valid_transform_types() if not isinstance(t, Enum)
-            ]
-            if isinstance(value, Enum):
-                if value not in enums:
-                    raise ValueError(
-                        f"Forbidden transform type for feature with key {key}",
-                    )
-            else:
-                if len(no_enums) == 0:
-                    raise ValueError(
-                        f"Forbidden transform type for feature with key {key}",
-                    )
-                if not isinstance(value, tuple(no_enums)):
-                    raise ValueError(
-                        f"Forbidden transform type for feature with key {key}",
-                    )
-
+            if not isinstance(value, tuple(feat.valid_transform_types())):
+                raise ValueError(
+                    f"Forbidden transform type for feature with key {key}",
+                )
+            if isinstance(value, CategoricalEncoding):
+                value.validate_for_feature(feat)
         return specs
 
     def get_bounds(
@@ -874,6 +753,7 @@ class Inputs(_BaseFeatures[AnyInput]):
 
         for feat in self.get():
             assert isinstance(feat, Input)
+            # categorical features delegate to their encoder inside get_bounds.
             lo, up = feat.get_bounds(
                 transform_type=specs.get(feat.key),
                 values=experiments[feat.key] if experiments is not None else None,
@@ -949,12 +829,7 @@ class Inputs(_BaseFeatures[AnyInput]):
 
 
 class Outputs(_BaseFeatures[AnyOutput]):
-    """Container of output features, only output features are allowed.
-
-    Attributes:
-        features (List(Outputs)): list of the features.
-
-    """
+    """Container of output features."""
 
     type: Literal["Outputs"] = "Outputs"
 

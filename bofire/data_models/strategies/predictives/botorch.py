@@ -1,6 +1,6 @@
-from typing import Annotated, Optional, Type
+from typing import Type
 
-from pydantic import Field, PositiveInt, model_validator
+from pydantic import Field, model_validator
 
 from bofire.data_models.constraints.api import Constraint, InterpointConstraint
 from bofire.data_models.domain.api import Domain, Outputs
@@ -9,7 +9,6 @@ from bofire.data_models.features.api import (
     CategoricalTaskInput,
     ContinuousInput,
 )
-from bofire.data_models.outlier_detection.api import OutlierDetections
 from bofire.data_models.strategies.predictives.acqf_optimization import (
     AnyAcqfOptimizer,
     BotorchOptimizer,
@@ -18,29 +17,30 @@ from bofire.data_models.strategies.predictives.predictive import PredictiveStrat
 from bofire.data_models.surrogates.api import (
     AnyBotorchSurrogate,
     BotorchSurrogates,
-    MixedSingleTaskGPSurrogate,
     MultiTaskGPSurrogate,
     SingleTaskGPSurrogate,
 )
 
 
 class BotorchStrategy(PredictiveStrategy):
-    # acquisition optimizer
-    acquisition_optimizer: AnyAcqfOptimizer = Field(
-        default_factory=lambda: BotorchOptimizer()
-    )
+    """Bayesian optimization with BoTorch: fits one surrogate per output and
+    proposes the candidates that maximize an acquisition function.
 
-    surrogate_specs: BotorchSurrogates = Field(
-        default_factory=lambda: BotorchSurrogates(surrogates=[]),
-        validate_default=True,
+    Outputs without a surrogate in `surrogate_specs` get a single-task GP, or the
+    mixed GP if the domain has categorical inputs without descriptors.
+    """
+
+    acquisition_optimizer: AnyAcqfOptimizer = Field(
+        default=BotorchOptimizer(),
+        description="How the acquisition function is maximized over the domain. It "
+        "also decides which constraints the strategy supports.",
     )
-    # outlier detection params
-    outlier_detection_specs: Optional[OutlierDetections] = None
-    min_experiments_before_outlier_check: PositiveInt = 1
-    frequency_check: PositiveInt = 1
-    # hyperopt params
-    frequency_hyperopt: Annotated[int, Field(ge=0)] = 0  # 0 indicates no hyperopt
-    folds: int = 5
+    surrogate_specs: BotorchSurrogates = Field(
+        default=BotorchSurrogates(surrogates=[]),
+        validate_default=True,
+        description="Surrogates for some or all outputs; each output without one "
+        "gets a default surrogate.",
+    )
     include_infeasible_exps_in_acqf_calc: bool = Field(
         default=False,
         description="Whether infeasible experiments should be included in the set "
@@ -87,44 +87,35 @@ class BotorchStrategy(PredictiveStrategy):
 
         return self
 
-    @model_validator(mode="after")
-    def validate_outlier_detection_specs_for_domain(self):
-        """Ensures that a outlier_detection model is specified for each output feature"""
-        if self.outlier_detection_specs is not None:
-            self.outlier_detection_specs._check_compability(
-                inputs=self.domain.inputs,
-                outputs=self.domain.outputs,
-            )
-        return self
-
     @classmethod
     def _generate_surrogate_specs(
         cls,
         domain: Domain,
         surrogate_specs: BotorchSurrogates,
     ) -> BotorchSurrogates:
-        """Method to generate model specifications when no model specs are passed
-        As default specification, a 5/2 matern kernel with automated relevance detection and normalization of the input features is used.
+        """Adds a default surrogate, as built by
+        `_generate_single_surrogate_spec_for_output`, for every output of the domain
+        without one, in the order of the domain's outputs.
 
         Args:
             domain (Domain): The domain defining the problem to be optimized with the strategy
-            surrogate_specs (List[ModelSpec], optional): List of model specification classes specifying the models to be used in the strategy. Defaults to None.
+            surrogate_specs: The surrogates passed to the strategy; extended in place.
 
         Raises:
-            KeyError: if there is a model spec for an unknown output feature
-            KeyError: if a model spec has an unknown input feature
+            ValueError: if the surrogates don't fit the domain's inputs and outputs.
+
         Returns:
-            List[ModelSpec]: List of model specification classes
+            BotorchSurrogates: The extended surrogates.
 
         """
         existing_keys = surrogate_specs.outputs.get_keys()
-        non_exisiting_keys = list(set(domain.outputs.get_keys()) - set(existing_keys))
-        _surrogate_specs = surrogate_specs.surrogates
-        for output_feature in non_exisiting_keys:
-            _surrogate_specs.append(
-                cls._generate_single_surrogate_spec_for_output(domain, output_feature)
-            )
-        surrogate_specs.surrogates = _surrogate_specs
+        for output_feature in domain.outputs.get_keys():
+            if output_feature not in existing_keys:
+                surrogate_specs.surrogates.append(
+                    cls._generate_single_surrogate_spec_for_output(
+                        domain, output_feature
+                    )
+                )
         surrogate_specs._check_compability(inputs=domain.inputs, outputs=domain.outputs)
         return surrogate_specs
 
@@ -142,12 +133,17 @@ class BotorchStrategy(PredictiveStrategy):
             AnyBotorchSurrogate: Spec for the surrogate for the given output feature.
         """
 
-        if len(domain.inputs.get(CategoricalInput, exact=True)):
-            return MixedSingleTaskGPSurrogate(
-                inputs=domain.inputs,
-                outputs=Outputs(
-                    features=[domain.outputs.get_by_key(output_feature)],
-                ),
+        # A categorical needs the mixed GP only if it is *not* descriptor-encoded: with
+        # descriptor data it turns into continuous columns a plain GP handles. Keyed on
+        # the data the feature carries, not on its type.
+        if any(
+            feat.descriptors is None
+            for feat in domain.inputs.get(CategoricalInput, exact=False)
+            if not isinstance(feat, CategoricalTaskInput)
+        ):
+            return SingleTaskGPSurrogate.mixed(
+                domain.inputs,
+                Outputs(features=[domain.outputs.get_by_key(output_feature)]),
             )
 
         return SingleTaskGPSurrogate(

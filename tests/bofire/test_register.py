@@ -3,12 +3,13 @@ from typing import Literal, Type
 from unittest.mock import MagicMock
 
 import pandas as pd
+import pytest
 
 from bofire.data_models.constraints.api import Constraint
 from bofire.data_models.domain.api import Domain, Inputs, Outputs
 from bofire.data_models.features.api import (
     AnyOutput,
-    CategoricalInput,
+    CategoricalTaskInput,
     ContinuousInput,
     ContinuousOutput,
     EngineeredFeature,
@@ -16,7 +17,11 @@ from bofire.data_models.features.api import (
 )
 from bofire.data_models.kernels.continuous import ContinuousKernel as _ContinuousBase
 from bofire.data_models.kernels.kernel import Kernel as KernelDataModel
+from bofire.data_models.likelihoods.likelihood import Likelihood as LikelihoodDataModel
 from bofire.data_models.llm.provider import LLMProvider
+from bofire.data_models.priors.constraint import (
+    PriorConstraint as PriorConstraintDataModel,
+)
 from bofire.data_models.priors.prior import Prior as PriorDataModel
 from bofire.data_models.strategies.strategy import Strategy as StrategyDataModel
 from bofire.data_models.surrogates.botorch import BotorchSurrogate
@@ -42,7 +47,7 @@ class _CustomStrategyDataModel(StrategyDataModel):
 
 
 class _CustomStrategy(Strategy):
-    def _ask(self, candidate_count):
+    def _ask(self, candidate_count, progress_callback=None):
         return pd.DataFrame()
 
     def has_sufficient_experiments(self) -> bool:
@@ -446,7 +451,7 @@ class TestRegisterBotorchSurrogate:
 
 
 # ---------------------------------------------------------------------------
-# Stub data models for kernels and priors
+# Stub data models for kernels, priors, and likelihoods
 # ---------------------------------------------------------------------------
 
 
@@ -456,6 +461,14 @@ class _CustomKernelDataModel(KernelDataModel):
 
 class _CustomPriorDataModel(PriorDataModel):
     type: Literal["CustomPrior"] = "CustomPrior"
+
+
+class _CustomConstraintDataModel(PriorConstraintDataModel):
+    type: Literal["CustomConstraint"] = "CustomConstraint"
+
+
+class _CustomLikelihoodDataModel(LikelihoodDataModel):
+    type: Literal["CustomLikelihood"] = "CustomLikelihood"
 
 
 # ---------------------------------------------------------------------------
@@ -472,7 +485,9 @@ class TestRegisterKernel:
 
         sentinel = MagicMock(name="gpytorch_kernel")
 
-        def my_map_fn(data_model, batch_shape, active_dims, features_to_idx_mapper):
+        def my_map_fn(
+            data_model, batch_shape, active_dims, features_to_idx_mapper, **kwargs
+        ):
             return sentinel
 
         kernels_api.register(_CustomKernelDataModel, my_map_fn)
@@ -496,7 +511,9 @@ class TestRegisterKernel:
         sentinel = MagicMock(name="gpytorch_kernel")
 
         @kernels_api.register(_CustomKernelDataModel)
-        def my_map_fn(data_model, batch_shape, active_dims, features_to_idx_mapper):
+        def my_map_fn(
+            data_model, batch_shape, active_dims, features_to_idx_mapper, **kwargs
+        ):
             return sentinel
 
         assert KERNEL_MAP[_CustomKernelDataModel] is my_map_fn
@@ -564,10 +581,76 @@ class TestRegisterPrior:
         # cleanup
         PRIOR_MAP.pop(_CustomPriorDataModel, None)
 
+    def test_register_constraint_is_mapped_as_a_constraint(self):
+        import bofire.priors.api as priors_api
+        from bofire.priors.mapper import CONSTRAINT_MAP, PRIOR_MAP
+
+        sentinel = MagicMock(name="gpytorch_constraint")
+
+        def my_map_fn(data_model, **kwargs):
+            return sentinel
+
+        priors_api.register(_CustomConstraintDataModel, my_map_fn)
+        assert CONSTRAINT_MAP[_CustomConstraintDataModel] is my_map_fn
+        assert _CustomConstraintDataModel not in PRIOR_MAP
+
+        dm = _CustomConstraintDataModel(initial_value=1.0)
+        assert priors_api.map_constraint(dm) is sentinel
+
+        # cleanup
+        CONSTRAINT_MAP.pop(_CustomConstraintDataModel, None)
+
     def test_register_exported_from_api(self):
         from bofire.priors.api import register
 
         assert callable(register)
+
+
+# ---------------------------------------------------------------------------
+# Likelihood registration tests
+# ---------------------------------------------------------------------------
+
+
+class TestRegisterLikelihood:
+    def test_register_and_map(self):
+        import bofire.likelihoods.api as likelihoods_api
+        from bofire.likelihoods.mapper import LIKELIHOOD_MAP
+
+        LIKELIHOOD_MAP.pop(_CustomLikelihoodDataModel, None)
+
+        sentinel = MagicMock(name="gpytorch_likelihood")
+
+        def my_map_fn(data_model, d, **kwargs):
+            return sentinel
+
+        likelihoods_api.register(_CustomLikelihoodDataModel, my_map_fn)
+        assert LIKELIHOOD_MAP[_CustomLikelihoodDataModel] is my_map_fn
+
+        result = likelihoods_api.map(_CustomLikelihoodDataModel(), d=1)
+        assert result is sentinel
+
+        # cleanup
+        LIKELIHOOD_MAP.pop(_CustomLikelihoodDataModel, None)
+
+    def test_register_decorator_syntax(self):
+        import bofire.likelihoods.api as likelihoods_api
+        from bofire.likelihoods.mapper import LIKELIHOOD_MAP
+
+        LIKELIHOOD_MAP.pop(_CustomLikelihoodDataModel, None)
+
+        sentinel = MagicMock(name="gpytorch_likelihood")
+
+        @likelihoods_api.register(_CustomLikelihoodDataModel)
+        def my_map_fn(data_model, d, **kwargs):
+            return sentinel
+
+        assert LIKELIHOOD_MAP[_CustomLikelihoodDataModel] is my_map_fn
+
+        result = likelihoods_api.map(_CustomLikelihoodDataModel(), d=1)
+        assert result is sentinel
+
+        # cleanup
+        LIKELIHOOD_MAP.pop(_CustomLikelihoodDataModel, None)
 
 
 # ---------------------------------------------------------------------------
@@ -630,32 +713,16 @@ class TestKernelPydanticIntegration:
         sk = ScaleKernel(base_kernel=_IntegrationKernelDataModel(my_param=3.0))
         assert isinstance(sk.base_kernel, _IntegrationKernelDataModel)
 
-    def test_custom_continuous_kernel_in_mixed_surrogate(self):
+    def test_custom_continuous_kernel_is_a_continuous_kernel(self):
         """A ContinuousKernel subclass should be auto-added to AnyContinuousKernel."""
         from bofire.data_models.kernels.api import (
             _CONTINUOUS_KERNEL_TYPES,
             register_kernel,
         )
-        from bofire.data_models.surrogates.mixed_single_task_gp import (
-            MixedSingleTaskGPSurrogate,
-        )
 
         register_kernel(_IntegrationContinuousKernel)
 
         assert _IntegrationContinuousKernel in _CONTINUOUS_KERNEL_TYPES
-
-        s = MixedSingleTaskGPSurrogate(
-            inputs=Inputs(
-                features=[
-                    ContinuousInput(key="a", bounds=(0, 1)),
-                    ContinuousInput(key="b", bounds=(0, 1)),
-                    CategoricalInput(key="c", categories=["x", "y"]),
-                ]
-            ),
-            outputs=_OUTPUTS,
-            continuous_kernel=_IntegrationContinuousKernel(),
-        )
-        assert isinstance(s.continuous_kernel, _IntegrationContinuousKernel)
 
     def test_custom_kernel_in_wedge_kernel(self):
         """A registered kernel should be usable as WedgeKernel.base_kernel."""
@@ -707,15 +774,33 @@ class TestPriorPydanticIntegration:
 
         register_prior(_IntegrationPriorDataModel)
 
+        from bofire.data_models.likelihoods.api import GaussianLikelihood
         from bofire.data_models.surrogates.single_task_gp import SingleTaskGPSurrogate
 
         s = SingleTaskGPSurrogate(
             inputs=_INPUTS,
             outputs=_OUTPUTS,
-            noise_prior=_IntegrationPriorDataModel(value=2.0),
+            likelihood=GaussianLikelihood(
+                noise_prior=_IntegrationPriorDataModel(value=2.0)
+            ),
         )
-        assert isinstance(s.noise_prior, _IntegrationPriorDataModel)
-        assert s.noise_prior.value == 2.0
+        assert isinstance(s.likelihood.noise_prior, _IntegrationPriorDataModel)
+        assert s.likelihood.noise_prior.value == 2.0
+
+    def test_custom_prior_as_mean_prior(self):
+        from bofire.data_models.means.api import ConstantMean
+        from bofire.data_models.priors.api import register_prior
+
+        register_prior(_IntegrationPriorDataModel)
+
+        from bofire.data_models.surrogates.single_task_gp import SingleTaskGPSurrogate
+
+        s = SingleTaskGPSurrogate(
+            inputs=_INPUTS,
+            outputs=_OUTPUTS,
+            mean=ConstantMean(prior=_IntegrationPriorDataModel(value=3.0)),
+        )
+        assert isinstance(s.mean.prior, _IntegrationPriorDataModel)
 
     def test_custom_prior_as_lengthscale_prior(self):
         from bofire.data_models.kernels.continuous import RBFKernel
@@ -742,6 +827,120 @@ class TestPriorPydanticIntegration:
 
         k = RBFKernel(lengthscale_prior=_MapperPrior())
         assert isinstance(k.lengthscale_prior, _MapperPrior)
+
+
+class _SingleTaskLikelihood(LikelihoodDataModel):
+    type: Literal["_SingleTaskLikelihood"] = "_SingleTaskLikelihood"
+
+
+class _MultiTaskLikelihood(LikelihoodDataModel):
+    type: Literal["_MultiTaskLikelihood"] = "_MultiTaskLikelihood"
+
+
+class _BothTasksLikelihood(LikelihoodDataModel):
+    type: Literal["_BothTasksLikelihood"] = "_BothTasksLikelihood"
+
+
+class _AdditiveFlagsLikelihood(LikelihoodDataModel):
+    type: Literal["_AdditiveFlagsLikelihood"] = "_AdditiveFlagsLikelihood"
+
+
+_MT_INPUTS = Inputs(
+    features=[
+        ContinuousInput(key="x", bounds=(0, 1)),
+        CategoricalTaskInput(key="task", categories=["a", "b"]),
+    ]
+)
+
+
+class TestLikelihoodPydanticIntegration:
+    """After register_likelihood, a custom likelihood should pass Pydantic
+    validation in exactly the Gaussian processes its flags name."""
+
+    @pytest.mark.parametrize(
+        "likelihood_cls, single_task, multi_task",
+        [
+            (_SingleTaskLikelihood, True, False),
+            (_MultiTaskLikelihood, False, True),
+            (_BothTasksLikelihood, True, True),
+        ],
+    )
+    def test_flags_choose_the_gaussian_processes(
+        self, likelihood_cls, single_task, multi_task
+    ):
+        from pydantic import ValidationError
+
+        from bofire.data_models.likelihoods.api import (
+            _LIKELIHOOD_TYPES,
+            register_likelihood,
+        )
+        from bofire.data_models.surrogates.multi_task_gp import MultiTaskGPSurrogate
+        from bofire.data_models.surrogates.single_task_gp import SingleTaskGPSurrogate
+
+        register_likelihood(
+            likelihood_cls, single_task=single_task, multi_task=multi_task
+        )
+        assert likelihood_cls in _LIKELIHOOD_TYPES
+
+        for surrogate_cls, inputs, accepted in [
+            (SingleTaskGPSurrogate, _INPUTS, single_task),
+            (MultiTaskGPSurrogate, _MT_INPUTS, multi_task),
+        ]:
+            if accepted:
+                s = surrogate_cls(
+                    inputs=inputs, outputs=_OUTPUTS, likelihood=likelihood_cls()
+                )
+                assert isinstance(s.likelihood, likelihood_cls)
+                # serialization round trip
+                assert surrogate_cls(**s.model_dump()) == s
+            else:
+                with pytest.raises(ValidationError):
+                    surrogate_cls(
+                        inputs=inputs, outputs=_OUTPUTS, likelihood=likelihood_cls()
+                    )
+
+    def test_flags_are_additive(self):
+        from bofire.data_models.likelihoods.api import (
+            _MULTI_TASK_LIKELIHOOD_TYPES,
+            _SINGLE_TASK_LIKELIHOOD_TYPES,
+            register_likelihood,
+        )
+        from bofire.data_models.surrogates.multi_task_gp import MultiTaskGPSurrogate
+
+        register_likelihood(_AdditiveFlagsLikelihood)
+        assert _AdditiveFlagsLikelihood not in _MULTI_TASK_LIKELIHOOD_TYPES
+
+        register_likelihood(
+            _AdditiveFlagsLikelihood, single_task=False, multi_task=True
+        )
+        assert _AdditiveFlagsLikelihood in _SINGLE_TASK_LIKELIHOOD_TYPES
+        assert _AdditiveFlagsLikelihood in _MULTI_TASK_LIKELIHOOD_TYPES
+        s = MultiTaskGPSurrogate(
+            inputs=_MT_INPUTS,
+            outputs=_OUTPUTS,
+            likelihood=_AdditiveFlagsLikelihood(),
+        )
+        assert isinstance(s.likelihood, _AdditiveFlagsLikelihood)
+
+    def test_custom_likelihood_in_botorch_surrogates(self):
+        from bofire.data_models.likelihoods.api import register_likelihood
+        from bofire.data_models.surrogates.api import (
+            BotorchSurrogates,
+            SingleTaskGPSurrogate,
+        )
+
+        register_likelihood(_SingleTaskLikelihood)
+
+        surrogates = BotorchSurrogates(
+            surrogates=[
+                SingleTaskGPSurrogate(
+                    inputs=_INPUTS,
+                    outputs=_OUTPUTS,
+                    likelihood=_SingleTaskLikelihood(),
+                )
+            ]
+        )
+        assert BotorchSurrogates(**surrogates.model_dump()) == surrogates
 
 
 # ---------------------------------------------------------------------------
@@ -784,7 +983,7 @@ class TestLLMProviderPydanticIntegration:
                 features=[
                     ContinuousOutput(
                         key="y",
-                        objective=MaximizeObjective(w=1.0),
+                        objective=MaximizeObjective(),
                     )
                 ]
             ),
@@ -817,7 +1016,7 @@ class TestLLMProviderPydanticIntegration:
                 features=[
                     ContinuousOutput(
                         key="y",
-                        objective=MaximizeObjective(w=1.0),
+                        objective=MaximizeObjective(),
                     )
                 ]
             ),
@@ -835,9 +1034,8 @@ class _IntegrationEngineeredFeature(EngineeredFeature):
     type: Literal["_IntegrationEngineered"] = "_IntegrationEngineered"
     order_id = 99
 
-    @property
-    def n_transformed_inputs(self) -> int:
-        return 1
+    def get_names(self, inputs) -> list:
+        return [self.key]
 
 
 class TestEngineeredFeatureRegistration:
@@ -885,9 +1083,8 @@ class TestEngineeredFeatureRegistration:
             type: Literal["_MapperEngineered"] = "_MapperEngineered"
             order_id = 100
 
-            @property
-            def n_transformed_inputs(self) -> int:
-                return 1
+            def get_names(self, inputs) -> list:
+                return [self.key]
 
         sentinel = MagicMock(name="append_features")
 
@@ -906,15 +1103,71 @@ class TestEngineeredFeatureRegistration:
             type: Literal["_DirectEngineered"] = "_DirectEngineered"
             order_id = 101
 
-            @property
-            def n_transformed_inputs(self) -> int:
-                return 1
+            def get_names(self, inputs) -> list:
+                return [self.key]
 
         sentinel = MagicMock(name="append_features")
         register(_DirectEngineered, lambda i, t, f: sentinel)
 
         assert _DirectEngineered in AGGREGATE_MAP
         assert _DirectEngineered in _ENGINEERED_FEATURE_TYPES
+
+
+# ---------------------------------------------------------------------------
+# Regression test for issue #794: a registered engineered feature was stored
+# in the container but silently dropped by the default ``get``/``get_keys``
+# filter, which was bound to ``AnyFeature`` at import time.
+# ---------------------------------------------------------------------------
+
+
+class _VisibleEngineeredFeature(EngineeredFeature):
+    type: Literal["_VisibleEngineered"] = "_VisibleEngineered"
+    order_id = 102
+
+    def get_names(self, inputs) -> list:
+        return [self.key]
+
+
+class TestRegisteredFeatureIsVisible:
+    """A registered engineered feature must be visible to the default filter."""
+
+    @pytest.fixture
+    def container(self):
+        from bofire.data_models.domain.features import EngineeredFeatures
+        from bofire.data_models.features.api import register_engineered_feature
+
+        register_engineered_feature(_VisibleEngineeredFeature)
+        return EngineeredFeatures(
+            features=[_VisibleEngineeredFeature(key="engineered", features=["a", "b"])]
+        )
+
+    @pytest.fixture
+    def inputs(self):
+        """Widths are resolved against the original inputs, so they are needed here."""
+        from bofire.data_models.domain.api import Inputs
+        from bofire.data_models.features.api import ContinuousInput
+
+        return Inputs(
+            features=[ContinuousInput(key=k, bounds=(0, 1)) for k in ("a", "b")]
+        )
+
+    def test_get_keys_sees_registered_feature(self, container):
+        assert container.get_keys() == ["engineered"]
+
+    def test_get_sees_registered_feature(self, container):
+        assert [f.key for f in container.get()] == ["engineered"]
+
+    def test_transformed_width_counts_registered_feature(self, container, inputs):
+        assert container.transformed_width(inputs) == 1
+
+    def test_features2idx_maps_registered_feature(self, container, inputs):
+        assert container.get_features2idx(inputs) == {"engineered": (0,)}
+
+    def test_generic_features_container_accepts_registered_feature(self, container):
+        """``AnyFeature`` is a separate union and has to be kept in sync too."""
+        from bofire.data_models.domain.features import Features
+
+        assert Features(features=list(container.get())).get_keys() == ["engineered"]
 
 
 # ---------------------------------------------------------------------------
@@ -1114,3 +1367,182 @@ class TestRebuildCoverage:
                     ):
                         found.add((obj, field_name))
         return found
+
+
+# ---------------------------------------------------------------------------
+# Duplicate registration
+#
+# Re-running registration code re-defines the data model as a *new* class
+# object that keeps the same ``type`` discriminator. The identity-based guard
+# used to miss this and silently append a duplicate, which later produced a
+# cryptic ``Value '...' for discriminator 'type' mapped to multiple choices``
+# error when a dependent discriminated union was built.
+#
+# Detection lives in the shared ``register_into`` helper used by every
+# ``register_*`` function, so it is covered once here (via the strategy
+# registry as a representative end-to-end case, plus a direct unit check)
+# instead of being re-tested for every registerable.
+# ---------------------------------------------------------------------------
+
+
+def _make_strategy_dm():
+    """Build a fresh strategy data model class with a fixed ``type`` literal."""
+
+    class _DupStrategyDataModel(StrategyDataModel):
+        type: Literal["DupStrategy"] = "DupStrategy"
+
+        def is_constraint_implemented(self, my_type: Type[Constraint]) -> bool:
+            return True
+
+        @classmethod
+        def is_feature_implemented(cls, my_type: Type[Feature]) -> bool:
+            return True
+
+    return _DupStrategyDataModel
+
+
+class TestDuplicateRegistration:
+    def _cleanup(self):
+        import bofire.data_models.strategies.actual_strategy_type as ast_mod
+        from bofire.strategies.mapper_actual import STRATEGY_MAP as ACTUAL_MAP
+
+        for cls in list(ast_mod._ACTUAL_STRATEGY_TYPES):
+            if getattr(cls, "__name__", "") == "_DupStrategyDataModel":
+                ast_mod._ACTUAL_STRATEGY_TYPES.remove(cls)
+        for cls in list(ACTUAL_MAP):
+            if getattr(cls, "__name__", "") == "_DupStrategyDataModel":
+                ACTUAL_MAP.pop(cls, None)
+
+    def test_same_class_is_noop(self):
+        import bofire.strategies.api as strategies_api
+
+        self._cleanup()
+        try:
+            DM = _make_strategy_dm()
+            strategies_api.register(DM, _CustomStrategy)
+            # Registering the identical class object again is a silent no-op.
+            strategies_api.register(DM, _CustomStrategy)
+            import bofire.data_models.strategies.actual_strategy_type as ast_mod
+
+            assert ast_mod._ACTUAL_STRATEGY_TYPES.count(DM) == 1
+        finally:
+            self._cleanup()
+
+    def test_conflicting_type_raises_clear_error(self):
+        import bofire.strategies.api as strategies_api
+
+        self._cleanup()
+        try:
+            strategies_api.register(_make_strategy_dm(), _CustomStrategy)
+            # A different class object with the same ``type`` must be rejected.
+            with pytest.raises(ValueError, match="already registered"):
+                strategies_api.register(_make_strategy_dm(), _CustomStrategy)
+        finally:
+            self._cleanup()
+
+    def test_class_without_fixed_type_is_rejected(self):
+        """A registerable must declare a fixed ``type`` discriminator."""
+        from bofire.data_models._register_utils import register_into
+
+        class _NoType:
+            pass
+
+        with pytest.raises(ValueError, match="fixed `type` discriminator"):
+            register_into([], _NoType, kind="strategy")
+
+
+# ---------------------------------------------------------------------------
+# Scalarization registration tests
+# ---------------------------------------------------------------------------
+
+
+def _scalarization_domain() -> Domain:
+    from bofire.data_models.objectives.api import MaximizeObjective
+
+    return Domain(
+        inputs=Inputs(features=[ContinuousInput(key="x", bounds=(0, 1))]),
+        outputs=Outputs(
+            features=[
+                ContinuousOutput(key="y1", objective=MaximizeObjective()),
+                ContinuousOutput(key="y2", objective=MaximizeObjective()),
+            ]
+        ),
+    )
+
+
+class TestRegisterScalarization:
+    def test_register_and_use_in_strategies(self):
+        from pydantic import TypeAdapter
+
+        import bofire.strategies.api as strategies
+        from bofire.data_models.strategies._register import _rebuild_scalarization_union
+        from bofire.data_models.strategies.api import (
+            AlwaysTrueCondition,
+            AnyStrategy,
+            NumberOfExperimentsCondition,
+            RandomStrategy,
+            Scalarization,
+            SoboStrategy,
+            Step,
+            StepwiseStrategy,
+        )
+        from bofire.data_models.strategies.predictives.scalarization import (
+            _SCALARIZATION_TYPES,
+        )
+        from bofire.strategies.predictives.scalarization import SCALARIZATION_MAP
+
+        class _MinimumScalarization(Scalarization):
+            """Maximizes the smallest of the output values."""
+
+            type: Literal["_MinimumScalarization"] = "_MinimumScalarization"
+
+        @strategies.register_scalarization(_MinimumScalarization)
+        def map_minimum(data_model, domain, experiments, input_preprocessing_specs):
+            return lambda samples, X=None: samples.min(dim=-1).values
+
+        try:
+            domain = _scalarization_domain()
+            data_model = SoboStrategy(
+                domain=domain, scalarization=_MinimumScalarization()
+            )
+            stepwise = StepwiseStrategy(
+                domain=domain,
+                steps=[
+                    Step(
+                        strategy_data=RandomStrategy(domain=domain),
+                        condition=NumberOfExperimentsCondition(n_experiments=2),
+                    ),
+                    Step(strategy_data=data_model, condition=AlwaysTrueCondition()),
+                ],
+            )
+            for obj in (data_model, stepwise):
+                loaded = TypeAdapter(AnyStrategy).validate_json(obj.model_dump_json())
+                assert loaded.model_dump(mode="json") == obj.model_dump(mode="json")
+            loaded = TypeAdapter(AnyStrategy).validate_json(stepwise.model_dump_json())
+            assert isinstance(
+                loaded.steps[1].strategy_data.scalarization, _MinimumScalarization
+            )
+
+            strategy = strategies.map(data_model)
+            experiments = pd.DataFrame(
+                {"x": [0.1, 0.5, 0.9], "y1": [0.2, 0.4, 0.6], "y2": [0.6, 0.1, 0.3]}
+            )
+            strategy.tell(experiments)
+            objective, constraints, _ = strategy._get_objective_and_constraints()
+            assert constraints is None
+            assert objective.objective is not None
+            assert len(strategy.ask(1)) == 1
+        finally:
+            # leave the unions as they were, for tests comparing annotations
+            _SCALARIZATION_TYPES.remove(_MinimumScalarization)
+            _rebuild_scalarization_union()
+            SCALARIZATION_MAP.pop(_MinimumScalarization)
+
+    def test_register_exported_from_api(self):
+        from bofire.data_models.strategies.api import register_scalarization
+        from bofire.strategies.api import (
+            register_scalarization as register_functional_scalarization,
+        )
+
+        assert callable(register_scalarization)
+        assert callable(register_functional_scalarization)

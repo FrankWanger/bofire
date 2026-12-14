@@ -10,6 +10,7 @@ from bofire.data_models.strategies.stepwise.stepwise import Step
 from bofire.data_models.surrogates.api import BotorchSurrogates as BotorchSurrogateSpecs
 from bofire.strategies.data_models.candidate import Candidate
 from bofire.strategies.mapper_actual import map as map_actual
+from bofire.strategies.progress import AskProgressCallback
 from bofire.strategies.strategy import Strategy, make_strategy
 from bofire.surrogates.botorch_surrogates import BotorchSurrogates
 from bofire.transforms.transform import Transform
@@ -45,13 +46,17 @@ class StepwiseStrategy(Strategy):
     def get_step(self) -> Tuple[Strategy, Optional[Transform]]:
         """Returns the strategy at the current step and the corresponding transform if given."""
         for i, condition in enumerate(self.conditions):
-            if condition.evaluate(self.domain, experiments=self.experiments):
-                return self.strategies[i], self.transforms[
-                    i
-                ]  # ty: ignore[invalid-return-type]
+            if condition.evaluate(
+                self.strategies[i], self.domain, experiments=self.experiments
+            ):
+                return self.strategies[i], self.transforms[i]
         raise ValueError("No condition could be satisfied.")
 
-    def _ask(self, candidate_count: Optional[PositiveInt]) -> pd.DataFrame:
+    def _ask(
+        self,
+        candidate_count: Optional[PositiveInt],
+        progress_callback: Optional[AskProgressCallback] = None,
+    ) -> pd.DataFrame:
         strategy, transform = self.get_step()
 
         candidate_count = candidate_count or 1
@@ -70,7 +75,9 @@ class StepwiseStrategy(Strategy):
         if transformed_candidates is not None and len(transformed_candidates) > 0:
             strategy.set_candidates(transformed_candidates)
         # ask and return
-        candidates = strategy.ask(candidate_count=candidate_count)
+        candidates = strategy.ask(
+            candidate_count=candidate_count, progress_callback=progress_callback
+        )
         if transform is not None:
             return transform.untransform_candidates(candidates)
         return candidates

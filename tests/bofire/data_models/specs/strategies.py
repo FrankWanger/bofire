@@ -17,7 +17,6 @@ from bofire.data_models.constraints.api import (
     SelectionCondition,
 )
 from bofire.data_models.domain.api import Constraints, Domain, Inputs, Outputs
-from bofire.data_models.enum import SamplingMethodEnum
 from bofire.data_models.features.api import (
     CategoricalInput,
     CategoricalTaskInput,
@@ -30,6 +29,12 @@ from bofire.data_models.llm.provider import AnthropicLLMProvider
 from bofire.data_models.objectives.api import (
     MaximizeObjective,
     MaximizeSigmoidObjective,
+    MinimizeObjective,
+)
+from bofire.data_models.samplers.api import (
+    LatinHypercubeSampler,
+    SobolSampler,
+    UniformSampler,
 )
 from bofire.data_models.strategies.api import (
     AbsoluteMovingReferenceValue,
@@ -37,7 +42,18 @@ from bofire.data_models.strategies.api import (
     FixedReferenceValue,
     RelativeMovingReferenceValue,
     RelativeToMaxMovingReferenceValue,
+    WeightedScalarization,
 )
+from bofire.data_models.strategies.convergence_criteria.api import (
+    ExpMinRegretGapCriterion,
+    HypervolumeImprovementCriterion,
+    LogEipcCriterion,
+    ObjectiveImprovementCriterion,
+    ProbabilisticRegretBoundCriterion,
+    ProposalDeviationCriterion,
+    UcbLcbRegretBoundCriterion,
+)
+from bofire.data_models.strategies.llm import _DEFAULT_SYSTEM_PROMPT
 from bofire.data_models.surrogates.api import (
     BotorchSurrogates,
     LinearDeterministicSurrogate,
@@ -58,13 +74,13 @@ strategy_commons = {
         }
     ),
     "surrogate_specs": BotorchSurrogates(surrogates=[]).model_dump(),
-    "outlier_detection_specs": None,
     "seed": 42,
-    "min_experiments_before_outlier_check": 1,
-    "frequency_check": 1,
-    "frequency_hyperopt": 0,
-    "folds": 5,
     "include_infeasible_exps_in_acqf_calc": False,
+    "convergence_criterion": None,
+}
+sobo_commons = {
+    **strategy_commons,
+    "scalarization": None,
 }
 
 
@@ -88,6 +104,9 @@ specs.add_valid(
             }
         ).model_dump(),
         **strategy_commons,
+        "convergence_criterion": ProposalDeviationCriterion(
+            threshold=0.001, n_consecutive=2
+        ).model_dump(),
     },
 )
 
@@ -111,6 +130,9 @@ specs.add_valid(
             }
         ).model_dump(),
         **strategy_commons,
+        "convergence_criterion": HypervolumeImprovementCriterion(
+            min_improvement=0.01, n_lookback=5
+        ).model_dump(),
     },
 )
 
@@ -158,46 +180,100 @@ specs.add_valid(
             inputs=Inputs(features=[ContinuousInput(key="a", bounds=(0, 1))]),
             outputs=Outputs(features=[ContinuousOutput(key="alpha")]),
         ).model_dump(),
-        **strategy_commons,
+        **sobo_commons,
+        "acquisition_function": qPI(tau=0.1).model_dump(),
+        "convergence_criterion": ObjectiveImprovementCriterion(
+            min_improvement=0.01, n_lookback=5
+        ).model_dump(),
+    },
+)
+# One spec per GP-based convergence criterion, so each criterion is covered by
+# the serialization roundtrip tests.
+for _gp_criterion in [
+    UcbLcbRegretBoundCriterion(noise_variance=0.1, threshold_factor=2.0),
+    UcbLcbRegretBoundCriterion(
+        noise_variance="cv",
+        cv_fold_columns=["f0", "f1", "f2", "f3", "f4"],
+        threshold_factor=0.5,
+        lcb_method="optimize",
+        batch_size=256,
+    ),
+    ExpMinRegretGapCriterion(threshold_mode="adaptive", delta=0.1),
+    ExpMinRegretGapCriterion(
+        threshold_mode="median", rate=0.05, start_timing=15, noise_var_override=1e-6
+    ),
+    ExpMinRegretGapCriterion(threshold_mode="adaptive_median"),
+    LogEipcCriterion(lambda_cost=0.5, cost_column="cost", alpha=0.5),
+    ProbabilisticRegretBoundCriterion(epsilon=1.0, delta_mod=0.025, delta_est=0.025),
+]:
+    specs.add_valid(
+        strategies.SoboStrategy,
+        lambda criterion=_gp_criterion: {
+            "domain": Domain(
+                inputs=Inputs(features=[ContinuousInput(key="a", bounds=(0, 1))]),
+                outputs=Outputs(features=[ContinuousOutput(key="alpha")]),
+            ).model_dump(),
+            **sobo_commons,
+            "acquisition_function": qPI(tau=0.1).model_dump(),
+            "convergence_criterion": criterion.model_dump(),
+        },
+    )
+specs.add_valid(
+    strategies.SoboStrategy,
+    lambda: {
+        "domain": Domain(
+            inputs=Inputs(features=[ContinuousInput(key="a", bounds=(0, 1))]),
+            outputs=Outputs(features=[ContinuousOutput(key="alpha")]),
+        ).model_dump(),
+        "acquisition_optimizer": strategies.GeneticAlgorithmOptimizer(
+            population_size=4,
+            n_max_gen=1,
+            n_max_evals=20,
+            ga_progress_csv_path="ga_progress_specs.csv",
+        ).model_dump(),
+        "surrogate_specs": BotorchSurrogates(surrogates=[]).model_dump(),
+        "scalarization": None,
+        "seed": 42,
+        "include_infeasible_exps_in_acqf_calc": False,
         "acquisition_function": qPI(tau=0.1).model_dump(),
     },
 )
 specs.add_valid(
-    strategies.AdditiveSoboStrategy,
+    strategies.SoboStrategy,
     lambda: {
-        "domain": domain.valid().obj().model_dump(),
+        "domain": Domain(
+            inputs=Inputs(features=[ContinuousInput(key="a", bounds=(0, 1))]),
+            outputs=Outputs(features=[ContinuousOutput(key="alpha")]),
+        ).model_dump(),
+        "acquisition_optimizer": strategies.GeneticAlgorithmOptimizer(
+            population_size=4,
+            n_max_gen=1,
+            n_max_evals=20,
+            ga_progress_csv_path="ga_progress_specs_2.csv",
+        ).model_dump(),
+        "surrogate_specs": BotorchSurrogates(surrogates=[]).model_dump(),
+        "scalarization": None,
+        "seed": 42,
+        "include_infeasible_exps_in_acqf_calc": False,
         "acquisition_function": qPI(tau=0.1).model_dump(),
-        "use_output_constraints": True,
-        **strategy_commons,
     },
 )
-specs.add_valid(
-    strategies.MultiplicativeSoboStrategy,
-    lambda: {
-        "domain": domain.valid().obj().model_dump(),
-        **strategy_commons,
-        "acquisition_function": qPI(tau=0.1).model_dump(),
-    },
-)
-specs.add_valid(
-    strategies.MultiplicativeAdditiveSoboStrategy,
-    lambda: {
-        "domain": domain.valid().obj().model_dump(),
-        **strategy_commons,
-        "acquisition_function": qPI(tau=0.1).model_dump(),
-        "use_output_constraints": False,
-        "additive_features": ["o1"],
-    },
-)
-specs.add_valid(
-    strategies.CustomSoboStrategy,
-    lambda: {
-        "domain": domain.valid().obj().model_dump(),
-        **strategy_commons,
-        "acquisition_function": qPI(tau=0.1).model_dump(),
-        "use_output_constraints": True,
-    },
-)
+for _scalarization in [
+    WeightedScalarization(),
+    WeightedScalarization(use_output_constraints=False),
+    WeightedScalarization(weights={"o1": 0.5, "o2": 2.0}),
+    WeightedScalarization(additive_features=["o1", "o2"]),
+    WeightedScalarization(additive_features=["o1"], weights={"o2": 3.0}),
+]:
+    specs.add_valid(
+        strategies.SoboStrategy,
+        lambda scalarization=_scalarization: {
+            "domain": domain.valid().obj().model_dump(),
+            **strategy_commons,
+            "acquisition_function": qPI(tau=0.1).model_dump(),
+            "scalarization": scalarization.model_dump(),
+        },
+    )
 specs.add_valid(
     strategies.ActiveLearningStrategy,
     lambda: {
@@ -273,6 +349,7 @@ specs.add_valid(
         "solver_verbose": False,
         "solver_params": {},
         "kappa_fantasy": 10.0,
+        "convergence_criterion": None,
     },
 )
 
@@ -285,8 +362,7 @@ specs.add_valid(
         "num_base_samples": 1000,
         "n_burnin": 1000,
         "n_thinning": 32,
-        "fallback_sampling_method": SamplingMethodEnum.UNIFORM,
-        "sampler_kwargs": {},
+        "fallback_sampler": UniformSampler().model_dump(),
     },
 )
 
@@ -295,8 +371,7 @@ specs.add_valid(
     lambda: {
         "domain": domain.valid().obj().model_dump(),
         "seed": 42,
-        "fallback_sampling_method": SamplingMethodEnum.SOBOL,
-        "sampler_kwargs": {"scramble": True},
+        "fallback_sampler": SobolSampler(optimization="random-cd").model_dump(),
     },
 )
 
@@ -305,9 +380,18 @@ specs.add_valid(
     lambda: {
         "domain": domain.valid().obj().model_dump(),
         "seed": 42,
-        "fallback_sampling_method": SamplingMethodEnum.LHS,
-        "sampler_kwargs": {"scramble": True, "strength": 2},
+        "fallback_sampler": LatinHypercubeSampler(scramble=False).model_dump(),
     },
+)
+
+specs.add_invalid(
+    strategies.RandomStrategy,
+    lambda: {
+        "domain": domain.valid().obj().model_dump(),
+        "fallback_sampling_method": "SOBOL",
+    },
+    error=ValueError,
+    message="Extra inputs are not permitted",
 )
 
 for criterion in [
@@ -323,35 +407,34 @@ for criterion in [
         "quadratic",
         "fully-quadratic",
     ]:
-        for use_cyipopt in [True, False, None]:
+        for optimizer in ["ipopt", "pounce", "scipy"]:
             specs.add_valid(
                 strategies.DoEStrategy,
-                lambda criterion=criterion, formula=formula, use_cyipopt=use_cyipopt: {
+                lambda criterion=criterion, formula=formula, optimizer=optimizer: {
                     "domain": domain.valid().obj().model_dump(),
-                    "verbose": False,
                     "seed": 42,
                     "criterion": criterion(
                         formula=formula, transform_range=None
                     ).model_dump(),
-                    "use_hessian": False,
-                    "use_cyipopt": use_cyipopt,
+                    "optimizer": optimizer,
+                    "optimizer_options": None,
+                    "scip_params": None,
                     "return_fixed_candidates": False,
                 },
             )
 
-for use_cyipopt in [True, False, None]:
+for optimizer in ["ipopt", "pounce", "scipy"]:
     specs.add_valid(
         strategies.DoEStrategy,
-        lambda use_cyipopt=use_cyipopt: {
+        lambda optimizer=optimizer: {
             "domain": domain.valid().obj().model_dump(),
-            "verbose": False,
-            "ipopt_options": {"max_iter": 200, "print_level": 0},
+            "optimizer": optimizer,
+            "optimizer_options": {"max_iter": 200, "print_level": 0},
             "criterion": strategies.SpaceFillingCriterion(
-                sampling_fraction=0.3, transform_range=[-1, 1]
+                transform_range=[-1, 1]
             ).model_dump(),
             "seed": 42,
-            "use_hessian": False,
-            "use_cyipopt": use_cyipopt,
+            "scip_params": None,
             "return_fixed_candidates": False,
         },
     )
@@ -390,6 +473,73 @@ specs.add_valid(
         "seed": 42,
     },
 )
+
+specs.add_valid(
+    strategies.StepwiseStrategy,
+    lambda: {
+        "domain": tempdomain.model_dump(),
+        "steps": [
+            strategies.Step(
+                strategy_data=strategies.RandomStrategy(domain=tempdomain),
+                condition=strategies.CombiCondition(
+                    conditions=[
+                        strategies.NumberOfExperimentsCondition(n_experiments=5),
+                        strategies.DistinguishableValuesCondition(
+                            features={
+                                "i1": strategies.DistinguishableParameters(
+                                    threshold=0.1, n_different_elements=3
+                                ),
+                                "o1": strategies.DistinguishableParameters(
+                                    threshold=0.5, n_different_elements=2
+                                ),
+                            }
+                        ),
+                    ],
+                    n_required_conditions=1,
+                ),
+            ).model_dump(),
+            strategies.Step(
+                strategy_data=strategies.RandomStrategy(domain=tempdomain),
+                condition=strategies.AlwaysTrueCondition(),
+            ).model_dump(),
+        ],
+        "seed": 42,
+    },
+)
+
+_unknown_key_condition = strategies.DistinguishableValuesCondition(
+    features={
+        "z": strategies.DistinguishableParameters(threshold=0.5, n_different_elements=3)
+    }
+)
+for condition in [
+    _unknown_key_condition,
+    strategies.CombiCondition(
+        conditions=[
+            strategies.NumberOfExperimentsCondition(n_experiments=5),
+            _unknown_key_condition,
+        ],
+        n_required_conditions=1,
+    ),
+]:
+    specs.add_invalid(
+        strategies.StepwiseStrategy,
+        lambda condition=condition: {
+            "domain": tempdomain.model_dump(),
+            "steps": [
+                strategies.Step(
+                    strategy_data=strategies.RandomStrategy(domain=tempdomain),
+                    condition=condition,
+                ).model_dump(),
+                strategies.Step(
+                    strategy_data=strategies.RandomStrategy(domain=tempdomain),
+                    condition=strategies.AlwaysTrueCondition(),
+                ).model_dump(),
+            ],
+        },
+        error=ValueError,
+        message=r"\['z'\] missing from the domain",
+    )
 
 
 specs.add_valid(
@@ -703,7 +853,7 @@ specs.add_invalid(
 )
 
 specs.add_invalid(
-    strategies.AdditiveSoboStrategy,
+    strategies.SoboStrategy,
     lambda: {
         "domain": Domain(
             inputs=Inputs(
@@ -719,9 +869,156 @@ specs.add_invalid(
             ],
         ),
         "acquisition_function": qLogPF(),
+        "scalarization": WeightedScalarization(),
     },
     error=ValueError,
-    message="qLogPF acquisition function is only allowed in the ´SoboStrategy´.",
+    message="qLogPF acquisition function ignores the objectives, so it can't be "
+    "combined with a scalarization.",
+)
+
+# qLogPF on a domain with several plain objectives, as a feasibility step
+specs.add_valid(
+    strategies.SoboStrategy,
+    lambda: {
+        "domain": Domain(
+            inputs=Inputs(features=[ContinuousInput(key="a", bounds=(0, 1))]),
+            outputs=Outputs(
+                features=[
+                    ContinuousOutput(
+                        key="alpha",
+                        objective=MaximizeSigmoidObjective(tp=1, steepness=100),
+                    ),
+                    ContinuousOutput(key="beta", objective=MaximizeObjective()),
+                    ContinuousOutput(key="gamma", objective=MaximizeObjective()),
+                ]
+            ),
+        ).model_dump(),
+        **strategy_commons,
+        "acquisition_function": qLogPF().model_dump(),
+        "scalarization": None,
+    },
+)
+
+specs.add_invalid(
+    strategies.SoboStrategy,
+    lambda: {
+        "domain": Domain(
+            inputs=Inputs(features=[ContinuousInput(key="a", bounds=(0, 1))]),
+            outputs=[
+                ContinuousOutput(key="alpha", objective=MaximizeObjective()),
+                ContinuousOutput(key="beta", objective=MaximizeObjective()),
+                ContinuousOutput(key="gamma", objective=None),
+            ],
+        ),
+        "scalarization": WeightedScalarization(weights={"gamma": 2.0}),
+    },
+    error=ValueError,
+    message="Weight given for gamma, which is not an objective of the scalarization.",
+)
+
+specs.add_invalid(
+    strategies.SoboStrategy,
+    lambda: {
+        "domain": Domain(
+            inputs=Inputs(features=[ContinuousInput(key="a", bounds=(0, 1))]),
+            outputs=[
+                ContinuousOutput(key="alpha", objective=MaximizeObjective()),
+                ContinuousOutput(key="beta", objective=MaximizeObjective()),
+                ContinuousOutput(key="gamma", objective=None),
+            ],
+        ),
+    },
+    error=ValueError,
+    message="SoboStrategy without a scalarization can only optimize one objective",
+)
+
+specs.add_invalid(
+    strategies.SoboStrategy,
+    lambda: {
+        "domain": Domain(
+            inputs=Inputs(features=[ContinuousInput(key="a", bounds=(0, 1))]),
+            outputs=[
+                ContinuousOutput(key="alpha", objective=MaximizeObjective()),
+                ContinuousOutput(key="beta", objective=MinimizeObjective()),
+            ],
+        ),
+        "scalarization": WeightedScalarization(additive_features=["alpha"]),
+    },
+    error=ValueError,
+    message="WeightedScalarization can't multiply the objective of beta",
+)
+
+specs.add_valid(
+    strategies.SoboStrategy,
+    lambda: {
+        "domain": Domain(
+            inputs=Inputs(features=[ContinuousInput(key="a", bounds=(0, 1))]),
+            outputs=Outputs(
+                features=[
+                    ContinuousOutput(key="alpha", objective=MaximizeObjective()),
+                    ContinuousOutput(key="beta", objective=MinimizeObjective()),
+                ]
+            ),
+        ).model_dump(),
+        **strategy_commons,
+        "acquisition_function": qPI(tau=0.1).model_dump(),
+        "scalarization": WeightedScalarization(additive_features=["beta"]).model_dump(),
+    },
+)
+
+specs.add_invalid(
+    strategies.SoboStrategy,
+    lambda: {
+        "domain": Domain(
+            inputs=Inputs(features=[ContinuousInput(key="a", bounds=(0, 1))]),
+            outputs=[ContinuousOutput(key="alpha", objective=MaximizeObjective())],
+        ),
+        "scalarization": WeightedScalarization(),
+    },
+    error=ValueError,
+    message="WeightedScalarization requires at least 2 objectives to combine",
+)
+
+specs.add_invalid(
+    strategies.SoboStrategy,
+    lambda: {
+        "domain": Domain(
+            inputs=Inputs(features=[ContinuousInput(key="a", bounds=(0, 1))]),
+            outputs=[
+                ContinuousOutput(key="alpha", objective=MaximizeObjective()),
+                ContinuousOutput(key="beta", objective=MaximizeObjective()),
+            ],
+        ),
+        "scalarization": WeightedScalarization(additive_features=["gamma"]),
+    },
+    error=ValueError,
+    message="Additive feature given for gamma, which is not an objective of the "
+    "scalarization.",
+)
+
+specs.add_invalid(
+    strategies.MultiFidelityVarianceBasedStrategy,
+    lambda: {
+        "domain": Domain(
+            inputs=Inputs(
+                features=[
+                    ContinuousInput(key="a", bounds=(0, 1)),
+                    CategoricalTaskInput(
+                        key="task", categories=["task_hf", "task_lf"], fidelities=[0, 1]
+                    ),
+                ]
+            ),
+            outputs=Outputs(
+                features=[
+                    ContinuousOutput(key="alpha"),
+                    ContinuousOutput(key="beta"),
+                ]
+            ),
+        ),
+        "scalarization": WeightedScalarization(),
+    },
+    error=ValueError,
+    message="MultiFidelityVarianceBasedStrategy only supports a single objective",
 )
 
 specs.add_invalid(
@@ -740,7 +1037,7 @@ specs.add_invalid(
         ),
     },
     error=ValueError,
-    message="SOBO strategy can only deal with one no-constraint objective.",
+    message="SoboStrategy without a scalarization can only optimize one objective",
 )
 specs.add_invalid(
     strategies.SoboStrategy,
@@ -783,9 +1080,26 @@ specs.add_valid(
         "n_repetitions": 1,
         "n_center": 0,
         "n_generators": 0,
-        "generator": "",
+        "generator": None,
         "randomize_runorder": False,
     },
+)
+
+specs.add_invalid(
+    strategies.FractionalFactorialStrategy,
+    lambda: {
+        "domain": Domain(
+            inputs=Inputs(
+                features=[
+                    ContinuousInput(key=k, bounds=(0, 1)) for k in ["a", "b", "c"]
+                ],
+            ),
+        ).model_dump(),
+        "n_generators": 1,
+        "generator": "a b ab",
+    },
+    error=ValueError,
+    message="Provide either a generator or n_generators, not both.",
 )
 
 specs.add_invalid(
@@ -890,7 +1204,7 @@ specs.add_invalid(
         "n_repetitions": 1,
         "n_center": 0,
         "n_generators": 1,
-        "generator": "",
+        "generator": None,
     },
     error=ValueError,
     message="Design not possible, as main factors are confounded with each other.",
@@ -969,7 +1283,7 @@ specs.add_valid(
             ),
             outputs=Outputs(features=[ContinuousOutput(key="alpha")]),
         ).model_dump(),
-        **strategy_commons,
+        **sobo_commons,
         "acquisition_function": qEI().model_dump(),
         "fidelity_thresholds": 0.1,
     },
@@ -1022,7 +1336,7 @@ _llm_domain = Domain(
         ],
     ),
     outputs=Outputs(
-        features=[ContinuousOutput(key="y", objective=MaximizeObjective(w=1.0))]
+        features=[ContinuousOutput(key="y", objective=MaximizeObjective())]
     ),
 )
 
@@ -1035,11 +1349,11 @@ specs.add_valid(
             api_key_env_var="ANTHROPIC_API_KEY",
         ).model_dump(),
         "seed": 42,
-        "model_settings": None,
+        "model_settings": {},
         "output_retries": 3,
         "n_recent_experiments": None,
         "n_top_experiments": None,
-        "system_prompt": None,
+        "system_prompt": _DEFAULT_SYSTEM_PROMPT,
     },
 )
 

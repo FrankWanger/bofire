@@ -1,7 +1,7 @@
 import itertools
 from typing import List, Type
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 
 from bofire.data_models.base import BaseModel
 from bofire.data_models.domain.api import Inputs, Outputs
@@ -14,45 +14,32 @@ from bofire.data_models.surrogates.empirical import EmpiricalSurrogate
 from bofire.data_models.surrogates.fully_bayesian import (
     FullyBayesianSingleTaskGPSurrogate,
 )
-from bofire.data_models.surrogates.linear import LinearSurrogate
-from bofire.data_models.surrogates.map_saas import (
-    AdditiveMapSaasSingleTaskGPSurrogate,
-    EnsembleMapSaasSingleTaskGPSurrogate,
-)
-from bofire.data_models.surrogates.mixed_single_task_gp import (
-    MixedSingleTaskGPSurrogate,
-)
+from bofire.data_models.surrogates.map_saas import EnsembleMapSaasSingleTaskGPSurrogate
 from bofire.data_models.surrogates.mlp import (
     ClassificationMLPEnsemble,
     RegressionMLPEnsemble,
 )
 from bofire.data_models.surrogates.multi_task_gp import MultiTaskGPSurrogate
-from bofire.data_models.surrogates.polynomial import PolynomialSurrogate
 from bofire.data_models.surrogates.random_forest import RandomForestSurrogate
-from bofire.data_models.surrogates.shape import PiecewiseLinearGPSurrogate
+from bofire.data_models.surrogates.selection import SelectionSurrogate
 from bofire.data_models.surrogates.single_task_gp import SingleTaskGPSurrogate
-from bofire.data_models.surrogates.tanimoto_gp import TanimotoGPSurrogate
+from bofire.data_models.surrogates.surrogate import Surrogate
 from bofire.data_models.types import InputTransformSpecs
 from bofire.data_models.unions import tagged_union
 
 
-_BOTORCH_SURROGATE_TYPES: List[Type[BotorchSurrogate]] = [
+_BOTORCH_SURROGATE_TYPES: List[Type[Surrogate]] = [
     EmpiricalSurrogate,
     RandomForestSurrogate,
     SingleTaskGPSurrogate,
-    MixedSingleTaskGPSurrogate,
     RegressionMLPEnsemble,
     ClassificationMLPEnsemble,
     FullyBayesianSingleTaskGPSurrogate,
-    TanimotoGPSurrogate,
-    LinearSurrogate,
-    PolynomialSurrogate,
     LinearDeterministicSurrogate,
     CategoricalDeterministicSurrogate,
     MultiTaskGPSurrogate,
-    PiecewiseLinearGPSurrogate,
-    AdditiveMapSaasSingleTaskGPSurrogate,
     EnsembleMapSaasSingleTaskGPSurrogate,
+    SelectionSurrogate,
 ]
 
 AnyBotorchSurrogate = tagged_union(*_BOTORCH_SURROGATE_TYPES)
@@ -69,11 +56,18 @@ def register_botorch_surrogate(
 
     Args:
         data_model_cls: A concrete subclass of ``BotorchSurrogate``.
+
+    Raises:
+        ValueError: If a different botorch surrogate with the same ``type``
+            discriminator is already registered.
     """
+    from bofire.data_models._register_utils import register_into
+
     global AnyBotorchSurrogate
-    if data_model_cls in _BOTORCH_SURROGATE_TYPES:
+    if not register_into(
+        _BOTORCH_SURROGATE_TYPES, data_model_cls, kind="botorch surrogate"
+    ):
         return
-    _BOTORCH_SURROGATE_TYPES.append(data_model_cls)
     AnyBotorchSurrogate = tagged_union(*_BOTORCH_SURROGATE_TYPES)
     new_annotation = List[AnyBotorchSurrogate]
     BotorchSurrogates.__annotations__["surrogates"] = new_annotation
@@ -82,12 +76,15 @@ def register_botorch_surrogate(
 
 
 class BotorchSurrogates(BaseModel):
-    """ "List of botorch surrogates.
+    """The surrogates of a BoTorch strategy, one per output.
 
-    Behaves similar to a Surrogate.
+    Each surrogate predicts one output; together they cover every output of the
+    domain exactly once and use every input of the domain.
     """
 
-    surrogates: List[AnyBotorchSurrogate]
+    surrogates: List[AnyBotorchSurrogate] = Field(
+        description="One surrogate per output, each with exactly one output feature."
+    )
 
     @property
     def input_preprocessing_specs(self) -> InputTransformSpecs:
@@ -142,7 +139,7 @@ class BotorchSurrogates(BaseModel):
         for model in v:
             if len(model.outputs) != 1:
                 raise ValueError("Only single output surrogates allowed.")
-        # check that the output feature keys are distinctw
+        # check that the output feature keys are distinct
         used_output_feature_keys = list(
             itertools.chain.from_iterable([model.outputs.get_keys() for model in v]),
         )

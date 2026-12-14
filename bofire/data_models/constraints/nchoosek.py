@@ -2,7 +2,7 @@ from typing import Dict, Literal, Union
 
 import numpy as np
 import pandas as pd
-from pydantic import model_validator
+from pydantic import Field, NonNegativeInt, model_validator
 
 from bofire.data_models.constraints.constraint import IntrapointConstraint
 from bofire.data_models.domain.features import Inputs
@@ -16,19 +16,29 @@ def narrow_gaussian(x, ell=1e-3):
 class NChooseKConstraint(IntrapointConstraint):
     """NChooseK constraint that defines how many ingredients are allowed in a formulation.
 
-    Attributes:
-        features (List[str]): List of feature keys to which the constraint applies.
-        min_count (int): Minimal number of non-zero/active feature values.
-        max_count (int): Maximum number of non-zero/active feature values.
-        none_also_valid (bool): In case that min_count > 0,
-            this flag decides if zero active features are also allowed.
+    Bounds the *count* of active features rather than a weighted sum of their values,
+    which is what distinguishes it from `LinearInequalityConstraint`.
 
+    Examples:
+        >>> NChooseKConstraint(
+        ...     features=["x1", "x2", "x3"],
+        ...     min_count=1,
+        ...     max_count=2,
+        ...     none_also_valid=False,
+        ... )
     """
 
     type: Literal["NChooseKConstraint"] = "NChooseKConstraint"
-    min_count: int
-    max_count: int
-    none_also_valid: bool
+    min_count: NonNegativeInt = Field(
+        description="Minimal number of non-zero/active feature values.",
+    )
+    max_count: NonNegativeInt = Field(
+        description="Maximum number of non-zero/active feature values.",
+    )
+    none_also_valid: bool = Field(
+        description="In case that min_count > 0, this flag decides if zero active "
+        "features are also allowed.",
+    )
 
     def to_description(self) -> str:
         """Render as ``"Choose 1-3 active features from ['x1', 'x2', 'x3']"``.
@@ -79,8 +89,7 @@ class NChooseKConstraint(IntrapointConstraint):
         return self
 
     def __call__(self, experiments: pd.DataFrame) -> pd.Series:
-        """Smooth relaxation of NChooseK constraint by countig the number of zeros in a candidate by a sum of
-        narrow gaussians centered at zero.
+        """Smooth relaxation of NChooseK constraints by counting zeros with narrow gaussians.
 
         Args:
             experiments (pd.DataFrame): Data to evaluate the constraint on.
@@ -93,28 +102,27 @@ class NChooseKConstraint(IntrapointConstraint):
         def relu(x):
             return np.maximum(0, x)
 
-        indices = np.array(
-            [i for i, name in enumerate(experiments.columns) if name in self.features],
-            dtype=np.int64,
-        )
-        experiments_tensor = np.array(experiments.to_numpy())
+        experiments_tensor = experiments[self.features].to_numpy()
 
         max_count_violation = np.zeros(experiments_tensor.shape[0])
         min_count_violation = np.zeros(experiments_tensor.shape[0])
 
         if self.max_count != len(self.features):
             max_count_violation = relu(
-                -1 * narrow_gaussian(x=experiments_tensor[..., indices]).sum(axis=-1)
+                -1 * narrow_gaussian(x=experiments_tensor).sum(axis=-1)
                 + (len(self.features) - self.max_count),
             )
 
         if self.min_count > 0:
             min_count_violation = relu(
-                narrow_gaussian(x=experiments_tensor[..., indices]).sum(axis=-1)
+                narrow_gaussian(x=experiments_tensor).sum(axis=-1)
                 - (len(self.features) - self.min_count),
             )
 
-        return pd.Series(max_count_violation + min_count_violation)
+        return pd.Series(
+            max_count_violation + min_count_violation,
+            index=experiments.index,
+        )
 
     def count_is_valid(self, count: int) -> bool:
         """True if ``count`` non-zero features satisfies this NChooseK band.

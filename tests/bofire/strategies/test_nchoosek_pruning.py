@@ -22,7 +22,7 @@ from bofire.data_models.constraints.api import (
     ProductInequalityConstraint,
 )
 from bofire.data_models.domain.api import Domain
-from bofire.data_models.enum import CategoricalEncodingEnum
+from bofire.data_models.encodings.api import OneHotEncoding
 from bofire.data_models.features.api import (
     CategoricalInput,
     ContinuousInput,
@@ -223,7 +223,7 @@ def _make_simple_domain(
         )
         for i in range(n_features)
     ]
-    outputs = [ContinuousOutput(key="y", objective=MaximizeObjective(w=1.0))]
+    outputs = [ContinuousOutput(key="y", objective=MaximizeObjective())]
     return Domain.from_lists(inputs=inputs, outputs=outputs, constraints=constraints)
 
 
@@ -523,7 +523,7 @@ class TestVariantConstruction:
             ContinuousInput(key="x1", bounds=(0.0, 1.0)),
             ContinuousInput(key="x2", bounds=(0.0, 0.4)),
         ]
-        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective(w=1.0))]
+        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective())]
         domain = Domain.from_lists(
             inputs=inputs,
             outputs=outputs,
@@ -690,16 +690,16 @@ class TestPruneNchoosekEndToEnd:
         # dense X[0].
         d = X_dense.shape[1]
         joint_calls = [c for c in rec.calls if c.dim() == 3 and c.shape[1] == 2]
-        assert joint_calls, (
-            "expected at least one (..., 2, d) AF call during the " "inner loop for i=1"
-        )
+        assert (
+            joint_calls
+        ), "expected at least one (..., 2, d) AF call during the inner loop for i=1"
         for c in joint_calls:
             assert c.shape[-1] == d
             prefix_row = c[..., 0, :]  # broadcast across the b-dim
             # Every batch-row's prefix row equals the pruned X[0].
-            assert torch.allclose(prefix_row, out[0].expand_as(prefix_row)), (
-                "prefix row must equal the pruned candidate-0, not " "any other value"
-            )
+            assert torch.allclose(
+                prefix_row, out[0].expand_as(prefix_row)
+            ), "prefix row must equal the pruned candidate-0, not any other value"
             # And it must NOT equal the dense X[0] (otherwise the
             # joint-conditioning is bypassed).
             assert not torch.allclose(prefix_row, X_dense[0].expand_as(prefix_row))
@@ -1121,7 +1121,7 @@ class TestPruneNchoosekEndToEnd:
         # the pinned feature). The pruning should not touch x5.
         inputs = [ContinuousInput(key=f"x{i + 1}", bounds=(0.0, 1.0)) for i in range(4)]
         inputs.append(ContinuousInput(key="x5", bounds=(0.0, 1.0)))
-        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective(w=1.0))]
+        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective())]
         domain = Domain.from_lists(
             inputs=inputs,
             outputs=outputs,
@@ -1160,7 +1160,7 @@ class TestPruneNchoosekEndToEnd:
         # zero-action target (it is already zero by external decree)
         # and the final value must remain exactly 0.
         inputs = [ContinuousInput(key=f"x{i + 1}", bounds=(0.0, 1.0)) for i in range(5)]
-        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective(w=1.0))]
+        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective())]
         domain = Domain.from_lists(
             inputs=inputs,
             outputs=outputs,
@@ -1978,7 +1978,7 @@ class TestPinnedColumns:
         on the pinned column survives the QP projection exactly.
         """
         inputs = [ContinuousInput(key=f"x{i + 1}", bounds=(0.0, 1.0)) for i in range(5)]
-        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective(w=1.0))]
+        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective())]
         domain = Domain.from_lists(
             inputs=inputs,
             outputs=outputs,
@@ -2014,7 +2014,7 @@ class TestPinnedColumns:
         0.3, row 1 carries 0.8, both must survive pruning unchanged.
         """
         inputs = [ContinuousInput(key=f"x{i + 1}", bounds=(0.0, 1.0)) for i in range(5)]
-        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective(w=1.0))]
+        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective())]
         domain = Domain.from_lists(
             inputs=inputs,
             outputs=outputs,
@@ -2051,7 +2051,7 @@ class TestPinnedColumns:
         ``optimize_acqf`` polish; the pinned column must still survive.
         """
         inputs = [ContinuousInput(key=f"x{i + 1}", bounds=(0.0, 1.0)) for i in range(5)]
-        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective(w=1.0))]
+        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective())]
         domain = Domain.from_lists(
             inputs=inputs,
             outputs=outputs,
@@ -2081,7 +2081,7 @@ class TestPinnedColumns:
         action variant; pin must hold through every reopt call.
         """
         inputs = [ContinuousInput(key=f"x{i + 1}", bounds=(0.0, 1.0)) for i in range(5)]
-        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective(w=1.0))]
+        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective())]
         domain = Domain.from_lists(
             inputs=inputs,
             outputs=outputs,
@@ -2122,7 +2122,7 @@ class TestPinnedColumns:
             ContinuousInput(key=f"x{i + 1}", bounds=(0.0, 1.0)) for i in range(4)
         ]
         inputs.append(CategoricalInput(key="cat", categories=["A", "B", "C"]))
-        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective(w=1.0))]
+        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective())]
         domain = Domain.from_lists(
             inputs=inputs,
             outputs=outputs,
@@ -2143,7 +2143,7 @@ class TestPinnedColumns:
 
         # Force one-hot encoding so the categorical occupies multiple
         # columns — the nasty drift case.
-        specs: Dict[str, Any] = {"cat": CategoricalEncodingEnum.ONE_HOT}
+        specs: Dict[str, Any] = {"cat": OneHotEncoding()}
         features2idx, _ = domain.inputs._get_transform_info(specs)
         bounds = get_torch_bounds_from_domain(domain, specs)
         inequality_constraints = get_linear_constraints(
@@ -2221,7 +2221,7 @@ class TestPinnedColumns:
             ContinuousInput(key=f"x{i + 1}", bounds=(0.0, 1.0)) for i in range(4)
         ]
         inputs.append(ContinuousInput(key="x5", bounds=(0.0, 1.0)))
-        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective(w=1.0))]
+        outputs = [ContinuousOutput(key="y", objective=MaximizeObjective())]
         domain = Domain.from_lists(
             inputs=inputs,
             outputs=outputs,

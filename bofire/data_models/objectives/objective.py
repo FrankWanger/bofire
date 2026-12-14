@@ -8,6 +8,10 @@ from pydantic import Field
 from bofire.data_models.base import BaseModel
 
 
+TGt0 = Annotated[float, Field(gt=0)]
+TGe0 = Annotated[float, Field(ge=0)]
+
+
 class Objective(BaseModel):
     """The base class for all objectives"""
 
@@ -39,8 +43,3 @@ class Objective(BaseModel):
 # TODO: should this inherit from Objective?
 class ConstrainedObjective:
     """This abstract class offers a convenience routine for transforming sigmoid based objectives to botorch output constraints."""
-
-
-TGt0 = Annotated[float, Field(gt=0)]
-TGe0 = Annotated[float, Field(ge=0)]
-TWeight = Annotated[float, Field(gt=0, le=1)]

@@ -6,11 +6,13 @@ import pandas as pd
 import shap
 from pydantic import PositiveInt
 
+import bofire.strategies.convergence_criteria.api as convergence_criteria
 from bofire.data_models.features.task import TaskInput
-from bofire.data_models.strategies.api import Strategy as DataModel
+from bofire.data_models.strategies.api import PredictiveStrategy as DataModel
 from bofire.data_models.types import InputTransformSpecs
 from bofire.strategies.data_models.candidate import Candidate
 from bofire.strategies.data_models.values import InputValue, OutputValue
+from bofire.strategies.progress import AskProgressCallback
 from bofire.strategies.strategy import Strategy
 from bofire.surrogates.feature_importance import shap_importance
 from bofire.utils.naming_conventions import (
@@ -25,6 +27,10 @@ class PredictiveStrategy(Strategy):
     Provides abstract scaffold for fit, predict, and calc_acquistion methods.
     """
 
+    # Narrow the base ``Strategy._data_model`` annotation to the predictive data
+    # model so type checkers know it carries e.g. ``convergence_criterion``.
+    _data_model: DataModel
+
     def __init__(
         self,
         data_model: DataModel,
@@ -37,6 +43,24 @@ class PredictiveStrategy(Strategy):
     def is_fitted(self) -> bool:
         """Check if the strategy is fitted."""
         return self._is_fitted
+
+    def has_converged(self) -> bool:
+        """Returns whether the strategy has converged according to its convergence criterion.
+
+        The convergence criterion is evaluated against the internal state and
+        data of the strategy. If the criterion needs the strategy's surrogate
+        model(s), it reads them directly from the strategy. If no convergence
+        criterion is configured, the strategy is never considered converged.
+
+        Returns:
+            bool: True if the strategy's convergence criterion is met, False otherwise.
+
+        """
+        criterion = self._data_model.convergence_criterion
+        if criterion is None:
+            return False
+        evaluator = convergence_criteria.map(criterion)
+        return evaluator(criterion, self)
 
     @property
     @abstractmethod
@@ -62,6 +86,7 @@ class PredictiveStrategy(Strategy):
         candidate_count: Optional[PositiveInt] = None,
         add_pending: bool = False,
         raise_validation_error: bool = True,
+        progress_callback: Optional[AskProgressCallback] = None,
     ) -> pd.DataFrame:
         """Function to generate new candidates.
 
@@ -74,6 +99,9 @@ class PredictiveStrategy(Strategy):
             raise_validation_error (bool, optional): If true an error will be
                 raised if candidates violate constraints, otherwise only a
                 warning will be displayed. Defaults to True.
+            progress_callback: Called with an `AskProgressData` while the
+                acquisition function is optimized. Ignored by strategies that do
+                not optimize an acquisition function.
 
         Returns:
             pd.DataFrame: DataFrame with candidates (proposed experiments)
@@ -83,6 +111,7 @@ class PredictiveStrategy(Strategy):
             candidate_count=candidate_count,
             add_pending=add_pending,
             raise_validation_error=raise_validation_error,
+            progress_callback=progress_callback,
         )
         self.domain.validate_candidates(
             candidates=candidates,

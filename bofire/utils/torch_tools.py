@@ -4,11 +4,10 @@ from typing import Callable, Dict, List, Optional, Tuple, Type, Union
 import numpy as np
 import pandas as pd
 import torch
-from botorch.models.transforms.input import InputTransform, NumericToCategoricalEncoding
+from botorch.models.transforms.input import NumericToCategoricalEncoding
 from botorch.utils.datasets import SupervisedDataset
 from botorch.utils.objective import compute_smoothed_feasibility_indicator
 from torch import Tensor
-from torch.nn import Module
 
 from bofire.data_models.api import AnyObjective, Domain, Inputs, Outputs
 from bofire.data_models.constraints.api import (
@@ -19,15 +18,8 @@ from bofire.data_models.constraints.api import (
     NChooseKConstraint,
     ProductInequalityConstraint,
 )
-from bofire.data_models.enum import CategoricalEncodingEnum
-from bofire.data_models.features.api import (
-    CategoricalDescriptorInput,
-    CategoricalInput,
-    CategoricalMolecularInput,
-    ContinuousInput,
-    Input,
-)
-from bofire.data_models.molfeatures.api import AnyMolFeatures
+from bofire.data_models.encodings.api import AnyCategoricalEncoding, OrdinalEncoding
+from bofire.data_models.features.api import CategoricalInput, ContinuousInput, Input
 from bofire.data_models.objectives.api import (
     CloseToTargetObjective,
     ConstrainedCategoricalObjective,
@@ -45,7 +37,6 @@ from bofire.data_models.objectives.api import (
     TargetObjective,
 )
 from bofire.data_models.types import InputTransformSpecs
-from bofire.data_models.unions import to_list
 from bofire.strategies.strategy import Strategy
 
 
@@ -53,6 +44,11 @@ tkwargs = {
     "dtype": torch.double,
     "device": "cpu",
 }
+
+
+def pandas2torch(df: pd.DataFrame) -> torch.Tensor:
+    """Convert a pandas DataFrame to a PyTorch tensor."""
+    return torch.from_numpy(np.ascontiguousarray(df.to_numpy())).to(**tkwargs)
 
 
 def get_torch_bounds_from_domain(
@@ -123,6 +119,7 @@ def get_linear_constraints(
                 coefficients.append(
                     c.coefficients[i],
                 )  # if unit_scaled == False else c_scaled.coefficients[i])
+        # Construct in solver precision directly to avoid float32 rounding.
         if unit_scaled:
             lower = np.array(lower)
             upper = np.array(upper)
@@ -131,7 +128,7 @@ def get_linear_constraints(
             constraints.append(
                 (
                     torch.tensor(indices),
-                    -torch.tensor(scaled_coefficients).to(**tkwargs),
+                    -torch.tensor(scaled_coefficients, **tkwargs),
                     -(rhs + c.rhs - np.sum(np.array(coefficients) * lower)),
                 ),
             )
@@ -139,7 +136,7 @@ def get_linear_constraints(
             constraints.append(
                 (
                     torch.tensor(indices),
-                    -torch.tensor(coefficients).to(**tkwargs),
+                    -torch.tensor(coefficients, **tkwargs),
                     -(rhs + c.rhs),
                 ),
             )
@@ -211,13 +208,13 @@ def get_nchoosek_constraints(
         return torch.exp(-0.5 * (x / ell) ** 2)
 
     def max_constraint(indices: Tensor, num_features: int, max_count: int):
-        return lambda x: narrow_gaussian(x=x[..., indices]).sum(dim=-1) - (
-            num_features - max_count
+        return lambda x: (
+            narrow_gaussian(x=x[..., indices]).sum(dim=-1) - (num_features - max_count)
         )
 
     def min_constraint(indices: Tensor, num_features: int, min_count: int):
-        return lambda x: -narrow_gaussian(x=x[..., indices]).sum(dim=-1) + (
-            num_features - min_count
+        return lambda x: (
+            -narrow_gaussian(x=x[..., indices]).sum(dim=-1) + (num_features - min_count)
         )
 
     constraints = []
@@ -361,18 +358,18 @@ def constrained_objective2botorch(
         )
     if isinstance(objective, MinimizeSigmoidObjective):
         return (
-            [lambda Z: (Z[..., idx] - objective.tp)],
+            [lambda Z: Z[..., idx] - objective.tp],
             [1.0 / objective.steepness],
             idx + 1,
         )
     if isinstance(objective, TargetObjective):
         return (
             [
-                lambda Z: (Z[..., idx] - (objective.target_value - objective.tolerance))
-                * -1.0,
                 lambda Z: (
-                    Z[..., idx] - (objective.target_value + objective.tolerance)
+                    (Z[..., idx] - (objective.target_value - objective.tolerance))
+                    * -1.0
                 ),
+                lambda Z: Z[..., idx] - (objective.target_value + objective.tolerance),
             ],
             [1.0 / objective.steepness, 1.0 / objective.steepness],
             idx + 1,
@@ -493,61 +490,36 @@ def get_objective_callable(
             / (objective.upper_bound - objective.lower_bound)
         )
     if isinstance(objective, MinimizeObjective):
-        return lambda y, X=None: -1.0 * (
-            (y[..., idx] - objective.lower_bound)
-            / (objective.upper_bound - objective.lower_bound)
+        return lambda y, X=None: (
+            -1.0
+            * (
+                (y[..., idx] - objective.lower_bound)
+                / (objective.upper_bound - objective.lower_bound)
+            )
         )
     if isinstance(objective, CloseToTargetObjective):
-        return lambda y, X=None: -1.0 * (
-            torch.abs(y[..., idx] - objective.target_value) ** objective.exponent
+        return lambda y, X=None: (
+            -1.0
+            * (torch.abs(y[..., idx] - objective.target_value) ** objective.exponent)
         )
     if isinstance(objective, MinimizeSigmoidObjective):
-        return lambda y, X=None: (
-            1.0
-            - 1.0
-            / (
-                1.0
-                + torch.exp(-1.0 * objective.steepness * (y[..., idx] - objective.tp))
-            )
+        return lambda y, X=None: torch.sigmoid(
+            objective.steepness * (objective.tp - y[..., idx]),
         )
     if isinstance(objective, MaximizeSigmoidObjective):
-        return lambda y, X=None: (
-            1.0
-            / (
-                1.0
-                + torch.exp(-1.0 * objective.steepness * (y[..., idx] - objective.tp))
-            )
+        return lambda y, X=None: torch.sigmoid(
+            objective.steepness * (y[..., idx] - objective.tp),
         )
     if isinstance(objective, MovingMaximizeSigmoidObjective):
         tp = x_adapt.max().item() + objective.tp
-        return lambda y, X=None: (
-            1.0 / (1.0 + torch.exp(-1.0 * objective.steepness * (y[..., idx] - tp)))
-        )
+        return lambda y, X=None: torch.sigmoid(objective.steepness * (y[..., idx] - tp))
     if isinstance(objective, TargetObjective):
-        return lambda y, X=None: (
-            1.0
-            / (
-                1.0
-                + torch.exp(
-                    -1
-                    * objective.steepness
-                    * (y[..., idx] - (objective.target_value - objective.tolerance)),
-                )
-            )
-            * (
-                1.0
-                - 1.0
-                / (
-                    1.0
-                    + torch.exp(
-                        -1.0
-                        * objective.steepness
-                        * (
-                            y[..., idx] - (objective.target_value + objective.tolerance)
-                        ),
-                    )
-                )
-            )
+        return lambda y, X=None: torch.sigmoid(
+            objective.steepness
+            * (y[..., idx] - (objective.target_value - objective.tolerance)),
+        ) * torch.sigmoid(
+            objective.steepness
+            * ((objective.target_value + objective.tolerance) - y[..., idx]),
         )
 
     if isinstance(objective, IncreasingDesirabilityObjective):
@@ -639,7 +611,7 @@ def get_objective_callable(
                 ),
                 t,
             )
-            return y * objective.w
+            return y
 
         return objective_callable_
 
@@ -652,7 +624,7 @@ def get_objective_callable(
             in_range = (x >= objective.lower_bound) & (x <= objective.upper_bound)
             y[in_range] = 1.0
 
-            return y * objective.w
+            return y
 
         return objective_callable_
 
@@ -661,61 +633,13 @@ def get_objective_callable(
     )
 
 
-def get_custom_botorch_objective(
-    outputs: Outputs,
-    f: Callable[
-        [
-            Tensor,
-            List[Callable[[Tensor, Optional[Tensor]], Tensor]],
-            List[float],
-            Tensor,
-        ],
-        Tensor,
-    ],
-    experiments: pd.DataFrame,
-    exclude_constraints: bool = True,
-) -> Callable[[Tensor, Tensor], Tensor]:
-    callables = [
-        get_objective_callable(
-            idx=i,
-            objective=feat.objective,
-            x_adapt=torch.from_numpy(
-                outputs.preprocess_experiments_one_valid_output(feat.key, experiments)[
-                    feat.key
-                ].values,
-            ).to(**tkwargs),
-        )
-        for i, feat in enumerate(outputs.get())
-        if feat.objective is not None
-        and (
-            not isinstance(feat.objective, ConstrainedObjective)
-            if exclude_constraints
-            else True
-        )
-    ]
-    weights = [
-        feat.objective.w
-        for i, feat in enumerate(outputs.get())
-        if feat.objective is not None
-        and (
-            not isinstance(feat.objective, ConstrainedObjective)
-            if exclude_constraints
-            else True
-        )
-    ]
-
-    def objective(samples: torch.Tensor, X: torch.Tensor) -> torch.Tensor:
-        return f(samples, callables, weights, X)
-
-    return objective
-
-
 def _callables_and_weights(
     outputs: Outputs,
     experiments: pd.DataFrame,
     exclude_constraints: bool = False,
     allowed_objectives: Optional[List[Type[Objective]]] = None,
-    adapt_weights_to_1_inf: bool = False,
+    weights: Optional[Dict[str, float]] = None,
+    normalize_weights: bool = False,
 ) -> Tuple[List[Callable], List[float], List[str]]:
     """
     Extract callables and weights from outputs object
@@ -725,7 +649,8 @@ def _callables_and_weights(
         experiments (pd.DataFrame): DataFrame containing the experiments that are used for adapting the objectives
         exclude_constraints (bool): exclude constraints
         allowed_objectives (Optional[List[Type[Objective]]]): limit to allowed objectives
-        adapt_weights_to_1_inf (bool): transform weights from [0,1] to [1,inf) space
+        weights: Weight per output key; outputs not listed have weight 1.
+        normalize_weights: Whether the weights are rescaled to sum to 1.
 
     Returns:
         callables (List[Callable]): list of callables
@@ -741,7 +666,7 @@ def _callables_and_weights(
         ].values
         return torch.from_numpy(x).to(**tkwargs)
 
-    callables, weights, keys = [], [], []
+    callables, weights_, keys = [], [], []
 
     for i, feat in enumerate(outputs.get()):
         if feat.objective is None:
@@ -763,52 +688,15 @@ def _callables_and_weights(
             )
         )
 
-        weights.append(feat.objective.w)
+        weights_.append(1.0 if weights is None else weights.get(feat.key, 1.0))
 
         keys.append(feat.key)
 
-    if adapt_weights_to_1_inf:
-        min_w = min(weights)
-        weights = [w / min_w for w in weights]
+    if normalize_weights:
+        sum_w = sum(weights_)
+        weights_ = [w / sum_w for w in weights_]
 
-    return callables, weights, keys
-
-
-def get_multiplicative_botorch_objective(
-    outputs: Outputs, experiments: pd.DataFrame, adapt_weights_to_1_inf: bool = True
-) -> Callable[[Tensor, Tensor], Tensor]:
-    callables, weights, _ = _callables_and_weights(
-        outputs, experiments, adapt_weights_to_1_inf=adapt_weights_to_1_inf
-    )
-
-    def objective(samples: torch.Tensor, X: torch.Tensor) -> torch.Tensor:
-        val = torch.tensor(1.0).to(**tkwargs)
-        for c, w in zip(callables, weights):
-            val = val * c(samples, None) ** w
-        return val
-
-    return objective
-
-
-def get_additive_botorch_objective(
-    outputs: Outputs,
-    experiments: pd.DataFrame,
-    exclude_constraints: bool = True,
-) -> Callable[[Tensor, Tensor], Tensor]:
-    callables, weights, _ = _callables_and_weights(
-        outputs,
-        experiments,
-        exclude_constraints=exclude_constraints,
-        adapt_weights_to_1_inf=False,
-    )
-
-    def objective(samples: Tensor, X: Tensor) -> Tensor:
-        val = torch.tensor(0.0).to(**tkwargs)
-        for c, w in zip(callables, weights):
-            val = val + c(samples, None) * w
-        return val
-
-    return objective
+    return callables, weights_, keys
 
 
 def get_multiobjective_objective(
@@ -833,7 +721,6 @@ def get_multiobjective_objective(
         outputs,
         experiments,
         allowed_objectives=allowed_objectives,
-        adapt_weights_to_1_inf=False,
     )
 
     def objective(samples: Tensor, X: Optional[Tensor] = None) -> Tensor:
@@ -842,12 +729,12 @@ def get_multiobjective_objective(
     return objective
 
 
-def get_multiplicative_additive_objective(
+def get_multiplicative_additive_botorch_objective(
     outputs: Outputs,
     experiments: pd.DataFrame,
-    exclude_constraints: bool = True,
+    exclude_constraints: bool = False,
     additive_features: Optional[List[str]] = None,
-    adapt_weights_to_1_inf: bool = True,
+    weights: Optional[Dict[str, float]] = None,
 ) -> Callable[[Tensor, Tensor], Tensor]:
     """Computes the objective as a mix of multiplicative and additive objectives. By default, all objectives are multiplicative.
     Additive features (inputs or outputs) can be specified in the `additive_features` list.
@@ -865,18 +752,21 @@ def get_multiplicative_additive_objective(
         experiments
         exclude_constraints
         additive_features (List[str]): list of features that should be treated as additive
-        adapt_weights_to_1_inf (bool): will transform weights from [0,1] to [1,inf) space
+        weights: Weight per output key; outputs not listed have weight 1.
+        weights: Weight per output key, normalized to sum to 1; outputs not listed
+            have weight 1.
 
     Returns:
         objective (callable): callable that can be used by botorch for optimization
 
     """
 
-    callables, weights, keys = _callables_and_weights(
+    callables, weights_, keys = _callables_and_weights(
         outputs,
         experiments,
         exclude_constraints=exclude_constraints,
-        adapt_weights_to_1_inf=adapt_weights_to_1_inf,
+        weights=weights,
+        normalize_weights=True,
     )
 
     if additive_features is None:
@@ -904,7 +794,7 @@ def get_multiplicative_additive_objective(
         weights_additive,
         callables_multiplicative,
         weights_multiplicative,
-    ) = _differ_additive_and_multiplicative_features(callables, weights, keys)
+    ) = _differ_additive_and_multiplicative_features(callables, weights_, keys)
 
     def objective(samples: Tensor, X: Optional[Tensor] = None) -> Tensor:
         additive_objective = torch.tensor(1.0).to(**tkwargs)
@@ -996,7 +886,12 @@ def interp1d(
         torch.Tensor: The interpolated values at the x_new x-coordinates.
 
     """
-    m = (y[1:] - y[:-1]) / (x[1:] - x[:-1])
+    dx = x[1:] - x[:-1]
+
+    # Soft-clamp spacing to avoid numerical blow-ups when x points collide.
+    dx = torch.clamp(dx, min=1e-8)
+
+    m = (y[1:] - y[:-1]) / dx
     b = y[:-1] - (m * x[:-1])
 
     idx = torch.sum(torch.ge(x_new[:, None], x[None, :]), 1) - 1
@@ -1005,105 +900,6 @@ def interp1d(
     itp = m[idx] * x_new + b[idx]
 
     return itp
-
-
-class InterpolateTransform(InputTransform, Module):
-    """Botorch input transform that interpolates values between given x and y values."""
-
-    def __init__(
-        self,
-        new_x: Tensor,
-        idx_x: List[int],
-        idx_y: List[int],
-        prepend_x: Tensor,
-        prepend_y: Tensor,
-        append_x: Tensor,
-        append_y: Tensor,
-        normalize_y: Tensor,
-        normalize_x: bool = False,
-        keep_original: bool = False,
-        transform_on_train: bool = True,
-        transform_on_eval: bool = True,
-        transform_on_fantasize: bool = True,
-    ):
-        super().__init__()
-        if len(set(idx_x + idx_y)) != len(idx_x) + len(idx_y):
-            raise ValueError("Indices are not unique.")
-
-        self.idx_x = torch.as_tensor(idx_x, dtype=torch.long)
-        self.idx_y = torch.as_tensor(idx_y, dtype=torch.long)
-
-        self.transform_on_train = transform_on_train
-        self.transform_on_eval = transform_on_eval
-        self.transform_on_fantasize = transform_on_fantasize
-        self.new_x = new_x
-
-        self.prepend_x = prepend_x
-        self.prepend_y = prepend_y
-        self.append_x = append_x
-        self.append_y = append_y
-        self.normalize_y = normalize_y
-
-        self.keep_original = keep_original
-        self.normalize_x = normalize_x
-
-        if len(self.idx_x) + len(self.prepend_x) + len(self.append_x) != len(
-            self.idx_y,
-        ) + len(self.prepend_y) + len(self.append_y):
-            raise ValueError("The number of x and y indices must be equal.")
-
-        if self.normalize_y.numel() != 1:
-            raise ValueError("normalize_y must be a single value.")
-
-    def _to(self, X: Tensor) -> None:
-        self.new_x = self.coefficient.to(X)
-
-    def append(self, X: Tensor, values: Tensor) -> Tensor:
-        shape = X.shape
-        values_reshaped = values.view(*([1] * (len(shape) - 1)), -1)
-        values_expanded = values_reshaped.expand(*shape[:-1], -1).to(X)
-        return torch.cat([X, values_expanded], dim=-1)
-
-    def prepend(self, X: Tensor, values: Tensor) -> Tensor:
-        shape = X.shape
-        values_reshaped = values.view(*([1] * (len(shape) - 1)), -1)
-        values_expanded = values_reshaped.expand(*shape[:-1], -1).to(X)
-        return torch.cat([values_expanded, X], dim=-1)
-
-    def transform(self, X: Tensor):
-        shapeX = X.shape
-
-        x = X[..., self.idx_x]
-
-        x = self.prepend(x, self.prepend_x)
-        x = self.append(x, self.append_x)
-
-        if self.normalize_x:
-            x_max = x.max(dim=-1, keepdim=True).values
-            x = x / torch.clamp(x_max, min=1e-8)
-
-        y = X[..., self.idx_y]
-
-        y = self.prepend(y, self.prepend_y)
-        y = self.append(y, self.append_y)
-
-        if self.normalize_y.numel() == 1:
-            y = y / self.normalize_y
-
-        if X.dim() == 3:
-            x = x.reshape((shapeX[0] * shapeX[1], x.shape[-1]))
-            y = y.reshape((shapeX[0] * shapeX[1], y.shape[-1]))
-
-        new_x = self.new_x.expand(x.shape[0], -1)
-        new_y = torch.vmap(interp1d)(x, y, new_x)
-
-        if X.dim() == 3:
-            new_y = new_y.reshape((shapeX[0], shapeX[1], new_y.shape[-1]))
-
-        if self.keep_original:
-            return torch.cat([new_y, X], dim=-1)
-
-        return new_y
 
 
 def create_supervised_dataset(
@@ -1128,9 +924,8 @@ def create_supervised_dataset(
         filtered_experiments,
         input_preprocessing_specs,
     )
-    X = torch.from_numpy(transformed.values).to(**tkwargs)
-    # Todo: catch it for categoricals
-    Y = torch.from_numpy(filtered_experiments[outputs.get_keys()]).to(**tkwargs)
+    X = pandas2torch(transformed)
+    Y = pandas2torch(filtered_experiments[outputs.get_keys()])
 
     return SupervisedDataset(
         X=X,
@@ -1154,32 +949,17 @@ class Encoder:
 
 
 def get_categorical_encoder(
-    feature: CategoricalInput, transform: Union[CategoricalEncodingEnum, AnyMolFeatures]
+    feature: CategoricalInput,
+    transform: AnyCategoricalEncoding,
 ) -> Encoder:
-    """Get the categorical transformer for a given feature."""
-    if isinstance(transform, tuple(to_list(AnyMolFeatures))):
-        assert isinstance(feature, CategoricalMolecularInput)
-        # filter out the highly-correlated descriptors
-        transform.remove_correlated_descriptors(feature.categories)
-        encodings = torch.from_numpy(
-            feature.to_descriptor_encoding(
-                transform, pd.Series(feature.categories)
-            ).values
-        ).to(**tkwargs)
-    elif transform == CategoricalEncodingEnum.ONE_HOT:
-        encodings = torch.from_numpy(
-            feature.to_onehot_encoding(pd.Series(feature.categories)).values
-        ).to(**tkwargs)
-    elif transform == CategoricalEncodingEnum.DESCRIPTOR:
-        assert isinstance(feature, CategoricalDescriptorInput)
-        encodings = torch.from_numpy(
-            feature.to_descriptor_encoding(pd.Series(feature.categories)).values
-        ).to(**tkwargs)
-    else:
-        raise ValueError(
-            f"No categorical transformer found for feature with key: {feature.key} "
-            f"and transform: {transform}"
-        )
+    """Build the in-model encoding matrix for a categorical feature.
+
+    Polymorphic: the encoding object (one-hot, descriptor, molecular, ...) knows
+    how to turn the feature's categories into the target columns.
+    """
+    encodings = torch.from_numpy(
+        transform.encode(feature, pd.Series(feature.categories)).values
+    ).to(**tkwargs)
     return Encoder(encodings)
 
 
@@ -1192,8 +972,10 @@ def get_NumericToCategorical_input_transform(
             transform_specs[feat.key],
         )
         for feat in inputs.get(CategoricalInput)
-        if transform_specs.get(feat.key, CategoricalEncodingEnum.ORDINAL)
-        is not CategoricalEncodingEnum.ORDINAL
+        # ordinal is the pre-model passthrough; it is expanded to the target
+        # encoding inside the model, all other encodings are built here.
+        if feat.key in transform_specs
+        and not isinstance(transform_specs[feat.key], OrdinalEncoding)
     }
     if len(encoders) > 0:
         return NumericToCategoricalEncoding(

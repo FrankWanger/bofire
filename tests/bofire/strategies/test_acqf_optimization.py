@@ -1,6 +1,9 @@
 import unittest
 from typing import cast
 
+import numpy as np
+import pandas as pd
+import pytest
 import torch
 from botorch.acquisition.acquisition import AcquisitionFunction
 from botorch.utils.testing import MockAcquisitionFunction
@@ -20,6 +23,13 @@ from bofire.data_models.features.api import (
 from bofire.data_models.strategies.predictives.acqf_optimization import (
     BotorchOptimizer as BotorchOptimizerModel,
 )
+from bofire.data_models.strategies.predictives.acqf_optimization import (
+    GeneticAlgorithmOptimizer as GeneticAlgorithmOptimizerModel,
+)
+from bofire.data_models.strategies.predictives.sobo import (
+    SoboStrategy as SoboStrategyModel,
+)
+from bofire.strategies.api import SoboStrategy
 from bofire.strategies.predictives.acqf_optimization import (
     BotorchOptimizer,
     OptimizerEnum,
@@ -123,7 +133,7 @@ def test_get_arguments_for_optimizer():
     assert optimizer_args.inequality_constraints == []
     assert optimizer_args.ic_generator is None
     assert optimizer_args.nonlinear_inequality_constraints is None
-    assert optimizer_args.sequential is False
+    assert optimizer_args.sequential is optimizer_data.sequential
     assert optimizer_args.fixed_features == {}
     assert optimizer_args.options == {"batch_limit": 20, "maxiter": 2000}
 
@@ -238,6 +248,24 @@ def test_get_arguments_for_optimizer():
         bounds=get_bounds(domain),
     )
     assert optimizer_args.fixed_features == {1: 0.5}
+
+    # Semi-continuous features are handled by post-AF pruning, so they must not
+    # cause optimize_acqf_list to receive a fixed_features_list.
+    semi_feature = domain.inputs.get_by_key("x_2")
+    assert isinstance(semi_feature, ContinuousInput)
+    semi_feature.bounds = (1.0, 2.0)
+    semi_feature.allow_zero = True
+    optimizer_args = optimizer._get_arguments_for_optimizer(
+        optimizer=OptimizerEnum.OPTIMIZE_ACQF_LIST,
+        domain=domain,
+        candidate_count=2,
+        acqfs=[simple_acqf, simple_acqf],
+        bounds=get_bounds(domain),
+    )
+    assert isinstance(optimizer_args, _OptimizeAcqfListInput)
+    assert optimizer_args.fixed_features == {1: 0.5}
+    assert optimizer_args.fixed_features_list is None
+
     domain.inputs.features.append(
         CategoricalInput(key="x_cat", categories=[f"cat_{i}" for i in range(2)])
     )
@@ -302,3 +330,232 @@ def test_base_get_categorical_combinations():
             {1: 0.5, 6: 1, 7: 2},
         ],
     )
+
+
+def _semicontinuous_categorical_domain() -> Domain:
+    """Domain of issue #795 plus a categorical, which forces the mixed
+    optimizer while pruning handles the semi-continuous features.
+    """
+    return Domain.from_lists(
+        inputs=[
+            ContinuousInput(key=f"x{i}", bounds=(1.0, 20.0), allow_zero=True)
+            for i in (1, 2, 3)
+        ]
+        + [CategoricalInput(key="c", categories=["a", "b"])],
+        outputs=[ContinuousOutput(key="y")],
+    )
+
+
+def test_get_categorical_combinations_excludes_semicontinuous_when_pruning():
+    """Regression test for #795.
+
+    When pruning is applicable, the semi-continuous features are resolved by
+    the post-AF pruning step, so their on/off states must not additionally be
+    enumerated into the `fixed_features_list`. Enumerating them yields
+    combinations that pin *every* tensor column (all features off) next to
+    combinations that do not; `optimize_acqf_mixed` stacks the per-combination
+    acqf values, and botorch's all-features-fixed shortcut collapses the
+    restart dimension, so the stack raises
+    `RuntimeError: stack expects each tensor to be equal size`.
+    """
+    domain = _semicontinuous_categorical_domain()
+    optimizer = BotorchOptimizer(BotorchOptimizerModel())
+
+    combinations = optimizer.get_categorical_combinations(domain)
+
+    # only the two categorical levels, not 2 (categories) * 2**3 (on/off)
+    assert combinations == [{3: 0}, {3: 1}]
+
+    # and no combination pins every tensor column
+    n_columns = sum(len(idx) for idx in optimizer._features2idx(domain).values())
+    assert all(len(combo) < n_columns for combo in combinations)
+
+    # consistent with the count the optimizer routing is based on
+    assert len(combinations) == domain.inputs.get_number_of_categorical_combinations(
+        include_semicontinuous=False,
+    )
+
+
+def test_ask_with_semicontinuous_and_categorical():
+    """End-to-end regression test for #795: `ask` must not blow up in
+    `optimize_acqf_mixed` for a domain mixing `allow_zero` inputs with a
+    categorical input.
+    """
+    domain = _semicontinuous_categorical_domain()
+    experiments = pd.DataFrame(
+        {
+            "x1": [5.0, 10.0, 15.0, 18.0],
+            "x2": [5.0, 10.0, 15.0, 8.0],
+            "x3": [5.0, 10.0, 15.0, 12.0],
+            "c": ["a", "b", "a", "b"],
+            "y": [1.0, 2.0, 3.0, 4.0],
+            "valid_y": [1, 1, 1, 1],
+        },
+    )
+
+    data_model = SoboStrategyModel(domain=domain, seed=42)
+    strategy = SoboStrategy(data_model=data_model)
+    assert (
+        strategy.acqf_optimizer._determine_optimizer(domain, n_acqfs=1)
+        == OptimizerEnum.OPTIMIZE_ACQF_MIXED
+    )
+
+    strategy.tell(experiments)
+    candidates = strategy.ask(candidate_count=2)
+
+    assert len(candidates) == 2
+    for key in ["x1", "x2", "x3"]:
+        feat = cast(ContinuousInput, domain.inputs.get_by_key(key))
+        values = candidates[key]
+        # pruning resolves every semi-continuous feature to either zero or
+        # a value inside its bounds -- never into the forbidden gap
+        assert (
+            (values == 0.0) | ((values >= feat.bounds[0]) & (values <= feat.bounds[1]))
+        ).all()
+
+
+def _sobo_with_experiments(domain, optimizer, n_experiments=5):
+    strategy = SoboStrategy(
+        data_model=SoboStrategyModel(
+            domain=domain, acquisition_optimizer=optimizer, seed=42
+        )
+    )
+    experiments = domain.inputs.sample(n_experiments, seed=1)
+    experiments = experiments.assign(
+        **{
+            key: [float(i) for i in range(n_experiments)]
+            for key in domain.outputs.get_keys()
+        },
+        **{f"valid_{key}": 1 for key in domain.outputs.get_keys()},
+    )
+    strategy.tell(experiments)
+    return strategy
+
+
+def _assert_botorch_progress(events, allow_missing_values=False):
+    assert len(events) > 0
+    assert [e.step for e in events] == list(range(1, len(events) + 1))
+    values = [e.value for e in events]
+    if allow_missing_values:
+        values = [v for v in values if v is not None]
+    else:
+        assert None not in values
+    assert all(np.isfinite(v) for v in values)
+
+
+def test_botorch_optimizer_reports_progress():
+    strategy = _sobo_with_experiments(
+        Hartmann().domain,
+        BotorchOptimizerModel(n_restarts=2, n_raw_samples=16, maxiter=5),
+    )
+    events = []
+    strategy.ask(1, progress_callback=events.append)
+    _assert_botorch_progress(events)
+
+
+def test_botorch_optimizer_reports_progress_with_linear_constraint():
+    domain = Domain.from_lists(
+        inputs=[
+            ContinuousInput(key="x_1", bounds=(0, 1)),
+            ContinuousInput(key="x_2", bounds=(0, 1)),
+        ],
+        outputs=[ContinuousOutput(key="y")],
+        constraints=[
+            LinearInequalityConstraint(
+                features=["x_1", "x_2"], coefficients=[1.0, 1.0], rhs=1.5
+            )
+        ],
+    )
+    strategy = _sobo_with_experiments(
+        domain, BotorchOptimizerModel(n_restarts=2, n_raw_samples=16, maxiter=5)
+    )
+    events = []
+    strategy.ask(1, progress_callback=events.append)
+    # whether SLSQP (used under constraints) reports a value depends on the scipy version
+    _assert_botorch_progress(events, allow_missing_values=True)
+
+
+def test_ga_optimizer_reports_progress():
+    strategy = _sobo_with_experiments(
+        Hartmann().domain,
+        GeneticAlgorithmOptimizerModel(population_size=20, n_max_gen=5),
+    )
+    events = []
+    acqfs = strategy._get_acqfs(1)
+    # call the optimizer directly: `ask` post-processes the candidates
+    candidates = strategy.acqf_optimizer.optimize(
+        1, acqfs, strategy.domain, strategy.experiments, callback=events.append
+    )
+    assert len(events) > 0
+    steps = [e.step for e in events]
+    assert steps[0] == 1
+    assert all(b > a for a, b in zip(steps, steps[1:]))
+    # the best value never decreases, and the last one is the acqf value of the
+    # returned candidate (pins the sign convention: the GA minimizes -acqf)
+    values = [e.value for e in events]
+    assert values == sorted(values)
+    X = torch.tensor(candidates[strategy.domain.inputs.get_keys()].values, **tkwargs)
+    assert values[-1] == pytest.approx(acqfs[0](X.unsqueeze(0)).item(), rel=1e-6)
+
+
+def test_ga_optimizer_stops_when_evaluation_budget_is_exhausted():
+    strategy = _sobo_with_experiments(
+        Hartmann().domain,
+        GeneticAlgorithmOptimizerModel(population_size=20, n_max_evals=70),
+    )
+    events = []
+    strategy.ask(1, progress_callback=events.append)
+    # 70 evaluations at 20 per generation are exhausted after 4 generations
+    assert events[-1].step == 4
+
+
+def _categorical_domain(*n_categories):
+    return Domain.from_lists(
+        inputs=[
+            CategoricalInput(key=f"c{i}", categories=[f"v{j}" for j in range(n)])
+            for i, n in enumerate(n_categories)
+        ],
+        outputs=[ContinuousOutput(key="y")],
+    )
+
+
+@pytest.mark.parametrize("candidate_count", [1, 2])
+def test_exhaustive_search_reports_progress(candidate_count):
+    strategy = _sobo_with_experiments(
+        _categorical_domain(3, 2), BotorchOptimizerModel(), n_experiments=4
+    )
+    events = []
+    candidates = strategy.ask(candidate_count, progress_callback=events.append)
+    assert len(candidates) == candidate_count
+    # the 2 remaining choices fit one batch, which is scored once per candidate
+    assert [e.step for e in events] == list(range(1, candidate_count + 1))
+    assert all(np.isfinite(e.value) for e in events)
+
+
+def test_exhaustive_search_reports_one_step_per_batch_of_choices():
+    # 13 ** 3 = 2197 choices, i.e. 2 batches of at most 2048
+    strategy = _sobo_with_experiments(
+        _categorical_domain(13, 13, 13), BotorchOptimizerModel(), n_experiments=5
+    )
+    events = []
+    strategy.ask(1, progress_callback=events.append)
+    assert [e.step for e in events] == [1, 2]
+    # the value is the best one seen so far in the pass
+    assert events[1].value >= events[0].value
+
+
+def test_callback_warns_with_mixed_alternating_optimizer():
+    domain = Domain.from_lists(
+        inputs=[
+            ContinuousInput(key="x", bounds=(0, 1)),
+            CategoricalInput(key="c", categories=[f"v{j}" for j in range(11)]),
+        ],
+        outputs=[ContinuousOutput(key="y")],
+    )
+    strategy = _sobo_with_experiments(
+        domain, BotorchOptimizerModel(n_raw_samples=16, n_restarts=2, maxiter=5)
+    )
+    events = []
+    with pytest.warns(UserWarning, match="optimize_acqf_mixed_alternating"):
+        strategy.ask(1, progress_callback=events.append)
+    assert events == []

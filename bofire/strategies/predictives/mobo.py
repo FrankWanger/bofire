@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional, cast
+from typing import List, Optional, cast
 
 import numpy as np
 import torch
@@ -7,21 +7,20 @@ from botorch.acquisition.multi_objective.objective import (
     GenericMCMultiOutputObjective,
     MCMultiOutputObjective,
 )
-from pydantic import PositiveInt
 from typing_extensions import Self
 
 from bofire.data_models.acquisition_functions.api import (
     AnyMultiObjectiveAcquisitionFunction,
     qEHVI,
     qLogEHVI,
-    qLogNEHVI,
-    qNEHVI,
 )
 from bofire.data_models.domain.domain import Domain
 from bofire.data_models.objectives.api import ConstrainedObjective
-from bofire.data_models.outlier_detection.outlier_detections import OutlierDetections
 from bofire.data_models.strategies.api import ExplicitReferencePoint
 from bofire.data_models.strategies.api import MoboStrategy as DataModel
+from bofire.data_models.strategies.convergence_criteria.api import (
+    AnyConvergenceCriterion,
+)
 from bofire.data_models.strategies.predictives.acqf_optimization import AnyAcqfOptimizer
 from bofire.data_models.surrogates.botorch_surrogates import BotorchSurrogates
 from bofire.strategies.predictives.botorch import BotorchStrategy
@@ -30,6 +29,7 @@ from bofire.utils.multiobjective import get_ref_point_mask, infer_ref_point
 from bofire.utils.torch_tools import (
     get_multiobjective_objective,
     get_output_constraints,
+    pandas2torch,
     tkwargs,
 )
 
@@ -67,15 +67,17 @@ class MoboStrategy(BotorchStrategy):
         objective = self._get_objective()
         # in case that qehvi, qlogehvi is used we need also y
         if isinstance(self.acquisition_function, (qLogEHVI, qEHVI)):
-            Y = torch.from_numpy(
+            Y = pandas2torch(
                 self.domain.outputs.preprocess_experiments_all_valid_outputs(
                     self.experiments,
-                )[self.domain.outputs.get_keys()].values,
-            ).to(**tkwargs)
+                )[self.domain.outputs.get_keys()],
+            )
         else:
             Y = None
 
         assert self.model is not None
+
+        params = self.acquisition_function.model_dump()
 
         acqf = get_acquisition_function(
             self.acquisition_function.__class__.__name__,
@@ -89,11 +91,7 @@ class MoboStrategy(BotorchStrategy):
             mc_samples=self.acquisition_function.n_mc_samples,
             cache_root=None,
             alpha=self.acquisition_function.alpha,
-            prune_baseline=(
-                self.acquisition_function.prune_baseline
-                if isinstance(self.acquisition_function, (qLogNEHVI, qNEHVI))
-                else True
-            ),
+            prune_baseline=params.get("prune_baseline", True),
             Y=Y,
         )
         return [acqf]
@@ -137,17 +135,13 @@ class MoboStrategy(BotorchStrategy):
     def make(
         cls,
         domain: Domain,
-        ref_point: ExplicitReferencePoint | Dict[str, float] | None = None,
+        ref_point: ExplicitReferencePoint | None = None,
         acquisition_function: AnyMultiObjectiveAcquisitionFunction | None = None,
         acquisition_optimizer: AnyAcqfOptimizer | None = None,
         surrogate_specs: BotorchSurrogates | None = None,
-        outlier_detection_specs: OutlierDetections | None = None,
-        min_experiments_before_outlier_check: PositiveInt | None = None,
-        frequency_check: PositiveInt | None = None,
-        frequency_hyperopt: int | None = None,
-        folds: int | None = None,
         seed: int | None = None,
         include_infeasible_exps_in_acqf_calc: bool | None = False,
+        convergence_criterion: AnyConvergenceCriterion | None = None,
     ):
         """
         Creates an instance of a multi-objective strategy based on expected hypervolume improvement.
@@ -158,15 +152,11 @@ class MoboStrategy(BotorchStrategy):
 
         Parameters:
             domain: The domain specifying the search space.
-            ref_point: Reference point for hypervolume computation.
+            ref_point: Reference point for hypervolume computation. A mapping from
+                output keys to numbers is also accepted, as fixed reference values.
             acquisition_function: Acquisition function.
             acquisition_optimizer: Optimizer for the acquisition function.
             surrogate_specs: Surrogate model specifications.
-            outlier_detection_specs: Outlier detection configuration.
-            min_experiments_before_outlier_check: Minimum number of experiments before performing outlier detection.
-            frequency_check: Frequency at which to perform outlier checks.
-            frequency_hyperopt: Frequency at which to perform hyperparameter optimization.
-            folds: Number of folds for cross-validation for hyperparameter optimization.
             seed: Random seed for reproducibility.
             include_infeasible_exps_in_acqf_calc: Whether infeasible experiments should be included in the set
                 of experiments used to compute the acquisition function.

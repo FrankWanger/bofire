@@ -1,5 +1,5 @@
 from functools import partial
-from typing import Dict, List
+from typing import List
 
 import numpy as np
 import torch
@@ -26,8 +26,10 @@ from typing_extensions import Self
 from bofire.data_models.acquisition_functions.api import qMFHVKG
 from bofire.data_models.domain.api import Domain
 from bofire.data_models.features.api import ContinuousTaskInput
-from bofire.data_models.outlier_detection.outlier_detections import OutlierDetections
 from bofire.data_models.strategies.api import ExplicitReferencePoint
+from bofire.data_models.strategies.convergence_criteria.api import (
+    AnyConvergenceCriterion,
+)
 from bofire.data_models.strategies.predictives.acqf_optimization import AnyAcqfOptimizer
 from bofire.data_models.strategies.predictives.multi_fidelity_knowledge_gradient import (
     MultiFidelityHVKGStrategy as DataModel,
@@ -191,18 +193,14 @@ class MultiFidelityHVKGStrategy(MoboStrategy):
     def make(
         cls,
         domain: Domain,
-        ref_point: ExplicitReferencePoint | Dict[str, float] | None = None,
+        ref_point: ExplicitReferencePoint | None = None,
         acquisition_function: qMFHVKG | None = None,
         fidelity_cost_model_spec: LinearDeterministicSurrogate | None = None,
         acquisition_optimizer: AnyAcqfOptimizer | None = None,
         surrogate_specs: BotorchSurrogates | None = None,
-        outlier_detection_specs: OutlierDetections | None = None,
-        min_experiments_before_outlier_check: PositiveInt | None = None,
-        frequency_check: PositiveInt | None = None,
-        frequency_hyperopt: int | None = None,
-        folds: int | None = None,
         seed: int | None = None,
         include_infeasible_exps_in_acqf_calc: bool | None = False,
+        convergence_criterion: AnyConvergenceCriterion | None = None,
     ) -> Self:
         return make_strategy(cls, DataModel, locals())
 

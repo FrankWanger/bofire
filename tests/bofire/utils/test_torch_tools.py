@@ -1,4 +1,5 @@
 import importlib
+import math
 import random
 
 import numpy as np
@@ -17,16 +18,19 @@ from bofire.data_models.constraints.api import (
     NChooseKConstraint,
     ProductInequalityConstraint,
 )
+from bofire.data_models.descriptor_generators.api import Fingerprints
 from bofire.data_models.domain.api import Constraints, Domain, Inputs, Outputs
-from bofire.data_models.enum import CategoricalEncodingEnum
+from bofire.data_models.encodings.api import (
+    DescriptorEncoding,
+    OneHotEncoding,
+    OrdinalEncoding,
+)
 from bofire.data_models.features.api import (
-    CategoricalDescriptorInput,
     CategoricalInput,
-    CategoricalMolecularInput,
     ContinuousInput,
     ContinuousOutput,
 )
-from bofire.data_models.molfeatures.api import Fingerprints
+from bofire.data_models.features.descriptors import Descriptors
 from bofire.data_models.objectives.api import (
     CloseToTargetObjective,
     ConstrainedCategoricalObjective,
@@ -44,18 +48,14 @@ from bofire.data_models.objectives.api import (
 from bofire.data_models.strategies.api import RandomStrategy
 from bofire.utils.torch_tools import (
     Encoder,
-    InterpolateTransform,
     _callables_and_weights,
     constrained_objective2botorch,
-    get_additive_botorch_objective,
     get_categorical_encoder,
-    get_custom_botorch_objective,
     get_initial_conditions_generator,
     get_interpoint_constraints,
     get_linear_constraints,
     get_multiobjective_objective,
-    get_multiplicative_additive_objective,
-    get_multiplicative_botorch_objective,
+    get_multiplicative_additive_botorch_objective,
     get_nchoosek_constraints,
     get_nonlinear_constraints,
     get_NumericToCategorical_input_transform,
@@ -115,14 +115,14 @@ c3 = LinearInequalityConstraint(
 @pytest.mark.parametrize(
     "objective",
     [
-        MaximizeObjective(w=0.5),
-        MaximizeSigmoidObjective(steepness=1.0, tp=1.0, w=0.5),
-        MinimizeObjective(w=0.5),
-        MinimizeSigmoidObjective(steepness=1.0, tp=1.0, w=0.5),
-        TargetObjective(target_value=2.0, steepness=1.0, tolerance=1e-3, w=0.5),
-        CloseToTargetObjective(target_value=2.0, exponent=1.0, w=0.5),
-        MovingMaximizeSigmoidObjective(steepness=1, tp=-1, w=1),
-        # ConstantObjective(w=0.5, value=1.0),
+        MaximizeObjective(),
+        MaximizeSigmoidObjective(steepness=1.0, tp=1.0),
+        MinimizeObjective(),
+        MinimizeSigmoidObjective(steepness=1.0, tp=1.0),
+        TargetObjective(target_value=2.0, steepness=1.0, tolerance=1e-3),
+        CloseToTargetObjective(target_value=2.0, exponent=1.0),
+        MovingMaximizeSigmoidObjective(steepness=1, tp=-1),
+        # ConstantObjective(value=1.0),
         IncreasingDesirabilityObjective(
             bounds=(0, 2.5), log_shape_factor=0.0, clip=False
         ),
@@ -149,125 +149,86 @@ def test_get_objective_callable(objective):
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "objective",
+    [
+        MaximizeSigmoidObjective(tp=2, steepness=2),
+        MinimizeSigmoidObjective(tp=2, steepness=2),
+        MovingMaximizeSigmoidObjective(tp=-1, steepness=2),
+        TargetObjective(target_value=2, tolerance=1, steepness=2),
+    ],
+)
+def test_sigmoid_objective_saturation(objective, dtype):
+    def sigmoid_and_derivative(logit):
+        tail = math.exp(-abs(logit))
+        value = 1 / (1 + tail) if logit >= 0 else tail / (1 + tail)
+        return value, tail / (1 + tail) ** 2
+
+    is_target = isinstance(objective, TargetObjective)
+    xs = [-1000, -19, 1, 2, 3, 23, 1000] if is_target else [-1000, -18, 2, 22, 1000]
+    expected_values, expected_gradients = [], []
+    for x in xs:
+        if is_target:
+            lower, lower_grad = sigmoid_and_derivative(2 * (x - 1))
+            upper, upper_grad = sigmoid_and_derivative(2 * (3 - x))
+            expected_values.append(lower * upper)
+            expected_gradients.append(2 * (lower_grad * upper - lower * upper_grad))
+        else:
+            sign = -1 if isinstance(objective, MinimizeSigmoidObjective) else 1
+            value, gradient = sigmoid_and_derivative(sign * 2 * (x - 2))
+            expected_values.append(value)
+            expected_gradients.append(sign * 2 * gradient)
+
+    samples = torch.tensor(
+        [[[17, x, -11] for x in xs]] * 2,
+        dtype=dtype,
+        requires_grad=True,
+    )
+    x_adapt = torch.tensor([1, 3], dtype=dtype)
+    values = get_objective_callable(1, objective, x_adapt)(samples)
+    gradients = torch.autograd.grad(values.sum(), samples)[0]
+    assert torch.isfinite(gradients).all()
+    eps = torch.finfo(dtype).eps
+    torch.testing.assert_close(
+        values,
+        torch.tensor(expected_values, dtype=dtype).expand_as(values),
+        rtol=8 * eps,
+        atol=0,
+    )
+    expected = torch.zeros_like(samples)
+    expected[..., 1] = torch.tensor(expected_gradients, dtype=dtype)
+    torch.testing.assert_close(gradients, expected, rtol=8 * eps, atol=16 * eps)
+    tail_idx = -2 if is_target or isinstance(objective, MinimizeSigmoidObjective) else 1
+    assert (values[..., tail_idx] > 0).all()
+    assert (gradients[..., tail_idx, 1].abs() > 0).all()
+
+    series = pd.Series(xs, index=[f"experiment-{i}" for i in range(len(xs))], name="y")
+    with np.errstate(over="raise", invalid="raise"):
+        rewards = objective(series, x_adapt=pd.Series([1, 3]))
+        array_rewards = objective(series.to_numpy(), x_adapt=np.array([1, 3]))
+    pd.testing.assert_series_equal(
+        rewards,
+        pd.Series(expected_values, index=series.index, name=series.name),
+        rtol=1e-14,
+        atol=0,
+    )
+    np.testing.assert_allclose(array_rewards, expected_values, rtol=1e-14, atol=0)
+
+
 def test_moving_maximize_sigmoid_objective():
     samples = (torch.rand(50, 3, requires_grad=True) * 5.0).to(**tkwargs)
     a_samples = samples.detach().numpy()
     x_adapt = torch.tensor([1.0, 2.0, 3.0]).to(**tkwargs)
-    o1 = MovingMaximizeSigmoidObjective(steepness=1, tp=-1, w=1)
-    o2 = MaximizeSigmoidObjective(steepness=1.0, tp=2, w=1)
+    o1 = MovingMaximizeSigmoidObjective(steepness=1, tp=-1)
+    o2 = MaximizeSigmoidObjective(steepness=1.0, tp=2)
     assert np.allclose(
         o1.__call__(a_samples[:, 1], x_adapt=x_adapt.numpy()),
         o2.__call__(a_samples[:, 1], x_adapt=x_adapt.numpy()),
     )
 
 
-def f1(samples, callables, weights, X):
-    outputs_list = []
-    for c, w in zip(callables, weights):
-        outputs_list.append(c(samples, None) ** w)
-    samples = torch.stack(outputs_list, dim=-1)
-
-    return (samples[..., 0] + samples[..., 1]) * (samples[..., 0] * samples[..., 1])
-
-
-def f2(samples, callables, weights, X):
-    outputs_list = []
-    for c, w in zip(callables, weights):
-        outputs_list.append(c(samples, None) ** w)
-    samples = torch.stack(outputs_list, dim=-1)
-
-    return (
-        (samples[..., 0] + samples[..., 1])
-        * (samples[..., 0] * samples[..., 1])
-        * (samples[..., 0] * samples[..., 2])
-    )
-
-
-@pytest.mark.parametrize("f, exclude_constraints", [(f1, True), (f2, False)])
-def test_get_custom_botorch_objective(f, exclude_constraints):
-    experiments = pd.DataFrame(
-        {
-            "alpha": np.random.rand(10),
-            "beta": np.random.rand(10),
-            "gamma": np.random.rand(10),
-            "valid_alpha": [1] * 10,
-            "valid_beta": [1] * 10,
-            "valid_gamma": [1] * 10,
-        },
-    )
-    samples = (torch.rand(30, 3, requires_grad=True) * 5).to(**tkwargs)
-    a_samples = samples.detach().numpy()
-    obj1 = MaximizeObjective(w=1.0)
-    obj2 = MinimizeSigmoidObjective(steepness=1.0, tp=1.0, w=1.0)
-    obj3 = CloseToTargetObjective(w=1.0, target_value=2, exponent=1)
-    outputs = Outputs(
-        features=[
-            ContinuousOutput(
-                key="alpha",
-                objective=obj1,
-            ),
-            ContinuousOutput(
-                key="beta",
-                objective=obj2,
-            ),
-            ContinuousOutput(
-                key="gamma",
-                objective=obj3,
-            ),
-        ],
-    )
-    objective = get_custom_botorch_objective(
-        outputs,
-        f=f,
-        exclude_constraints=exclude_constraints,
-        experiments=experiments,
-    )
-    generic_objective = GenericMCObjective(objective=objective)
-    objective_forward = generic_objective.forward(samples)
-
-    # calc with numpy
-    reward1 = obj1(a_samples[:, 0])
-    reward2 = obj2(a_samples[:, 1])
-    reward3 = obj3(a_samples[:, 2])
-    # do the comparison
-    assert np.allclose(
-        (
-            (reward1**obj1.w + reward3**obj3.w) * (reward1**obj1.w * reward3**obj3.w)
-            if exclude_constraints
-            else (reward1**obj1.w + reward2**obj2.w)
-            * (reward1**obj1.w * reward2**obj2.w)
-            * (reward1**obj1.w * reward3**obj3.w)
-        ),
-        objective_forward.detach().numpy(),
-        rtol=1e-06,
-    )
-    if exclude_constraints:
-        constraints, etas = get_output_constraints(
-            outputs=outputs,
-            experiments=experiments,
-        )
-        generic_objective = ConstrainedMCObjective(
-            objective=objective,
-            constraints=constraints,
-            eta=torch.tensor(etas).to(**tkwargs),
-        )
-        objective_forward = generic_objective.forward(samples)
-        assert np.allclose(
-            np.clip(
-                (
-                    (reward1**obj1.w + reward3**obj3.w)
-                    * (reward1**obj1.w * reward3**obj3.w)
-                )
-                * reward2,
-                0,
-                None,
-            ),
-            objective_forward.detach().numpy(),
-            rtol=1e-06,
-        )
-
-
-def test_get_multiplicative_botorch_objective():
+def test_get_multiplicative_additive_botorch_objective_product():
     experiments = pd.DataFrame(
         {
             "alpha": np.random.rand(10),
@@ -276,24 +237,28 @@ def test_get_multiplicative_botorch_objective():
             "valid_beta": [1] * 10,
         },
     )
-    (obj1, obj2) = random.choices(
-        [
-            MaximizeObjective(w=0.5),
-            MaximizeSigmoidObjective(steepness=1.0, tp=1.0, w=0.5),
-            MinimizeObjective(w=1),
-            MinimizeSigmoidObjective(steepness=1.0, tp=1.0, w=0.5),
-            TargetObjective(target_value=2.0, steepness=1.0, tolerance=1e-3, w=0.5),
-            CloseToTargetObjective(target_value=2.0, exponent=1.0, w=1.0),
-        ],
-        k=2,
-    )
+    non_negative = [
+        MaximizeObjective(),
+        MaximizeSigmoidObjective(steepness=1.0, tp=1.0),
+        MinimizeSigmoidObjective(steepness=1.0, tp=1.0),
+        TargetObjective(target_value=2.0, steepness=1.0, tolerance=1e-3),
+    ]
+    # the normalized weights are fractional exponents, which need non-negative
+    # objective values
+    (obj1, obj2) = random.choices(non_negative, k=2)
     outputs = Outputs(
         features=[
             ContinuousOutput(key="alpha", objective=obj1),
             ContinuousOutput(key="beta", objective=obj2),
         ],
     )
-    objective = get_multiplicative_botorch_objective(outputs, experiments=experiments)
+    weights = {"alpha": 0.5, "beta": 2.0}
+    # without additive features, the scalarization is a weighted product
+    objective = get_multiplicative_additive_botorch_objective(
+        outputs,
+        experiments=experiments,
+        weights=weights,
+    )
     generic_objective = GenericMCObjective(objective=objective)
     samples = (torch.rand(30, 2, requires_grad=True) * 5).to(**tkwargs)
     a_samples = samples.detach().numpy()
@@ -302,8 +267,8 @@ def test_get_multiplicative_botorch_objective():
     reward1 = obj1(a_samples[:, 0])
     reward2 = obj2(a_samples[:, 1])
     # do the comparison
-    w1, w2 = obj1.w, obj2.w
-    w1, w2 = [w / min(w1, w2) for w in [w1, w2]]
+    w1, w2 = weights["alpha"], weights["beta"]
+    w1, w2 = w1 / (w1 + w2), w2 / (w1 + w2)
 
     assert np.allclose(
         # objective.reward(samples, desFunc)[0].detach().numpy(),
@@ -314,7 +279,7 @@ def test_get_multiplicative_botorch_objective():
 
 
 @pytest.mark.parametrize("exclude_constraints", [True, False])
-def test_get_additive_botorch_objective(exclude_constraints):
+def test_get_multiplicative_additive_botorch_objective_sum(exclude_constraints):
     experiments = pd.DataFrame(
         {
             "alpha": np.random.rand(10),
@@ -327,10 +292,9 @@ def test_get_additive_botorch_objective(exclude_constraints):
     )
     samples = (torch.rand(30, 3, requires_grad=True) * 5).to(**tkwargs)
     a_samples = samples.detach().numpy()
-    obj1 = MaximizeObjective(w=0.5)
-    obj2 = MinimizeSigmoidObjective(steepness=1.0, tp=1.0, w=0.5)
-    obj3 = CloseToTargetObjective(w=0.5, target_value=2, exponent=1)
-    # obj3 = MaximizeObjective(w=0.7)
+    obj1 = MaximizeObjective()
+    obj2 = MinimizeSigmoidObjective(steepness=1.0, tp=1.0)
+    obj3 = CloseToTargetObjective(target_value=2, exponent=1)
     outputs = Outputs(
         features=[
             ContinuousOutput(
@@ -347,10 +311,14 @@ def test_get_additive_botorch_objective(exclude_constraints):
             ),
         ],
     )
-    objective = get_additive_botorch_objective(
+    w1, w2, w3 = 0.5, 2.0, 0.7
+    # with all objectives additive, the scalarization is 1 plus a weighted sum
+    objective = get_multiplicative_additive_botorch_objective(
         outputs,
         exclude_constraints=exclude_constraints,
         experiments=experiments,
+        additive_features=["alpha", "beta", "gamma"],
+        weights={"alpha": w1, "beta": w2, "gamma": w3},
     )
     generic_objective = GenericMCObjective(objective=objective)
     objective_forward = generic_objective.forward(samples)
@@ -363,9 +331,9 @@ def test_get_additive_botorch_objective(exclude_constraints):
     assert np.allclose(
         # objective.reward(samples, desFunc)[0].detach().numpy(),
         (
-            reward1 * obj1.w + reward3 * obj3.w
+            1 + (reward1 * w1 + reward3 * w3) / (w1 + w3)
             if exclude_constraints
-            else reward1 * obj1.w + reward3 * obj3.w + reward2 * obj2.w
+            else 1 + (reward1 * w1 + reward3 * w3 + reward2 * w2) / (w1 + w2 + w3)
         ),
         objective_forward.detach().numpy(),
         rtol=1e-06,
@@ -382,7 +350,7 @@ def test_get_additive_botorch_objective(exclude_constraints):
         )
         objective_forward = generic_objective.forward(samples)
         assert np.allclose(
-            np.clip((reward1 * obj1.w + reward3 * obj3.w) * reward2, 0, None),
+            np.clip((1 + (reward1 * w1 + reward3 * w3) / (w1 + w3)) * reward2, 0, None),
             objective_forward.detach().numpy(),
             rtol=1e-06,
         )
@@ -447,6 +415,32 @@ def test_get_interpoint_equality_constraints():
     )
     constraints = get_interpoint_constraints(domain=domain, n_candidates=1)
     assert len(constraints) == 0
+
+
+@pytest.mark.parametrize(
+    "constraint_type", [LinearEqualityConstraint, LinearInequalityConstraint]
+)
+@pytest.mark.parametrize("unit_scaled", [False, True])
+def test_get_linear_constraints_preserves_decimal_precision(
+    constraint_type, unit_scaled
+):
+    domain = Domain.from_lists(
+        inputs=[ContinuousInput(key=k, bounds=(0, 2)) for k in ["a", "b"]],
+        constraints=[
+            constraint_type(features=["a", "b"], coefficients=[0.1, 1], rhs=0.3)
+        ],
+    )
+    default_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float32)
+        constraints = get_linear_constraints(
+            domain, constraint_type, unit_scaled=unit_scaled
+        )
+    finally:
+        torch.set_default_dtype(default_dtype)
+
+    expected = torch.tensor([-0.2, -2] if unit_scaled else [-0.1, -1], **tkwargs)
+    torch.testing.assert_close(constraints[0][1], expected, rtol=0, atol=0)
 
 
 def test_get_linear_constraints():
@@ -553,18 +547,17 @@ def test_get_linear_constraints_unit_scaled():
     assert torch.allclose(constraints[0][0], torch.tensor([1, 2, 0]))
 
 
-of1 = ContinuousOutput(key="of1", objective=MaximizeObjective(w=1.0))
+of1 = ContinuousOutput(key="of1", objective=MaximizeObjective())
 of2 = ContinuousOutput(
     key="of2",
     objective=MaximizeSigmoidObjective(
-        w=1.0,
         tp=0,
         steepness=2,
     ),
 )
 of3 = ContinuousOutput(
     key="of3",
-    objective=TargetObjective(w=1.0, tolerance=2, target_value=5, steepness=4),
+    objective=TargetObjective(tolerance=2, target_value=5, steepness=4),
 )
 
 
@@ -866,13 +859,16 @@ def test_get_nonlinear_constraints():
     assert len(get_nonlinear_constraints(domain=domain)) == 2
 
 
+WEIGHTS = {"alpha": 0.5, "beta": 2.0, "gamma": 1.5, "omega": 1.0}
+
+
 @pytest.fixture
 def mutiobjective_data():
     samples = (torch.rand(30, 4, requires_grad=True) * 5).to(**tkwargs)
     samples2 = (torch.rand(30, 512, 4, requires_grad=True) * 5).to(**tkwargs)
     a_samples = samples.detach().numpy()
     obj1 = MaximizeObjective()
-    obj2 = MinimizeSigmoidObjective(steepness=1.0, tp=1.0, w=0.5)
+    obj2 = MinimizeSigmoidObjective(steepness=1.0, tp=1.0)
     obj3 = MinimizeObjective()
     obj4 = CloseToTargetObjective(target_value=2.5, exponent=1)
     outputs = Outputs(
@@ -912,7 +908,7 @@ def mutiobjective_data():
 
 
 @pytest.fixture(
-    params=["default", "exclude_constraints", "allowed_objectives", "adapt_weights"]
+    params=["default", "exclude_constraints", "allowed_objectives", "normalize_weights"]
 )
 def _callables_and_weights_kwargs_testcase(request):
     return request.param
@@ -921,13 +917,13 @@ def _callables_and_weights_kwargs_testcase(request):
 def test_callables_and_weights(
     mutiobjective_data, _callables_and_weights_kwargs_testcase: str
 ):
-    kwargs = {}
+    kwargs = {"weights": WEIGHTS}
     if _callables_and_weights_kwargs_testcase == "exclude_constraints":
         kwargs["exclude_constraints"] = True
     elif _callables_and_weights_kwargs_testcase == "allowed_objectives":
         kwargs["allowed_objectives"] = [MaximizeObjective]
-    elif _callables_and_weights_kwargs_testcase == "adapt_weights":
-        kwargs["adapt_weights_to_1_inf"] = True
+    elif _callables_and_weights_kwargs_testcase == "normalize_weights":
+        kwargs["normalize_weights"] = True
 
     samples, samples2, a_samples, obj1, obj2, obj3, obj4, experiments, outputs = (
         mutiobjective_data
@@ -941,9 +937,9 @@ def test_callables_and_weights(
     elif _callables_and_weights_kwargs_testcase == "allowed_objectives":
         testkeys = ["alpha"]
 
-    weights_data_model = [outputs.get_by_key(k).objective.w for k in testkeys]
-    if _callables_and_weights_kwargs_testcase == "adapt_weights":
-        weights_data_model = [w / min(weights_data_model) for w in weights_data_model]
+    weights_data_model = [WEIGHTS[k] for k in testkeys]
+    if _callables_and_weights_kwargs_testcase == "normalize_weights":
+        weights_data_model = [w / sum(weights_data_model) for w in weights_data_model]
 
     assert testkeys == keys
     assert weights == weights_data_model
@@ -971,41 +967,18 @@ def test_get_multiobjective_objective(mutiobjective_data):
     assert np.allclose(objective_forward[..., 2].detach().numpy(), reward4)
 
 
-def test_get_additive_objective(mutiobjective_data):
+def test_get_multiplicative_additive_botorch_objective(mutiobjective_data):
     samples, samples2, a_samples, obj1, obj2, obj3, obj4, experiments, outputs = (
         mutiobjective_data
     )
 
-    objective = get_additive_botorch_objective(
-        outputs=outputs, experiments=experiments, exclude_constraints=False
-    )
-    generic_objective = GenericMCObjective(objective=objective)
-    # check the shape
-    objective_forward = generic_objective.forward(samples2, None)
-    assert objective_forward.shape == torch.Size((30, 512))
-    objective_forward = generic_objective.forward(samples, None)
-    assert objective_forward.shape == torch.Size((30,))
-    # check what is in
-    # calc with numpy
-    reward1 = obj1(a_samples[:, 0]) * obj1.w
-    reward2 = obj2(a_samples[:, 1]) * obj2.w
-    reward3 = obj3(a_samples[:, 2]) * obj3.w
-    reward4 = obj4(a_samples[:, 3]) * obj4.w
-    assert np.allclose(
-        reward1 + reward2 + reward3 + reward4, objective_forward.detach().numpy()
-    )
-
-
-def test_get_multiplicative_additive_objective(mutiobjective_data):
-    samples, samples2, a_samples, obj1, obj2, obj3, obj4, experiments, outputs = (
-        mutiobjective_data
-    )
-
-    objective = get_multiplicative_additive_objective(
+    objective = get_multiplicative_additive_botorch_objective(
         outputs=outputs,
         experiments=experiments,
         exclude_constraints=False,
-        additive_features=["gamma", "alpha"],
+        # the close-to-target objective `omega` is negative, so it is summed
+        additive_features=["gamma", "alpha", "omega"],
+        weights=WEIGHTS,
     )
     generic_objective = GenericMCObjective(objective=objective)
     # check the shape
@@ -1019,17 +992,19 @@ def test_get_multiplicative_additive_objective(mutiobjective_data):
     reward_beta = obj2(a_samples[:, 1])
     reward_gamma = obj3(a_samples[:, 2])
     reward_omega = obj4(a_samples[:, 3])
-    w_alpha, w_beta, w_gamma, w_omega = obj1.w, obj2.w, obj3.w, obj4.w
+    w_alpha, w_beta, w_gamma, w_omega = (
+        WEIGHTS[k] for k in ["alpha", "beta", "gamma", "omega"]
+    )
+    w_sum = w_alpha + w_beta + w_gamma + w_omega
     w_alpha, w_beta, w_gamma, w_omega = [
-        w / min([w_alpha, w_beta, w_gamma, w_omega])
-        for w in [w_alpha, w_beta, w_gamma, w_omega]
+        w / w_sum for w in [w_alpha, w_beta, w_gamma, w_omega]
     ]
 
-    additive_objective = 1.0 + reward_gamma * w_gamma + reward_alpha * w_alpha
-
-    multiplicative_objective = (
-        (reward_beta**w_beta) * (reward_omega**w_omega) * additive_objective
+    additive_objective = (
+        1.0 + reward_gamma * w_gamma + reward_alpha * w_alpha + reward_omega * w_omega
     )
+
+    multiplicative_objective = (reward_beta**w_beta) * additive_objective
 
     objective_forward = objective_forward.detach().numpy()
 
@@ -1041,11 +1016,12 @@ def test_get_initial_conditions_generator(sequential: bool):
     inputs = Inputs(
         features=[
             ContinuousInput(key="a", bounds=(0, 1)),
-            CategoricalDescriptorInput(
+            CategoricalInput(
                 key="b",
                 categories=["alpha", "beta", "gamma"],
-                descriptors=["omega", "gamma"],
-                values=[[0, 4], [1, 5], [3, 6]],
+                descriptors=Descriptors(
+                    columns={"omega": [0, 1, 3], "gamma": [4, 5, 6]}
+                ),
             ),
         ]
     )
@@ -1054,7 +1030,7 @@ def test_get_initial_conditions_generator(sequential: bool):
     # test with ordinal encoding
     generator = get_initial_conditions_generator(
         strategy=strategy,
-        transform_specs={"b": CategoricalEncodingEnum.ORDINAL},
+        transform_specs={"b": OrdinalEncoding()},
         ask_options={},
         sequential=sequential,
     )
@@ -1063,7 +1039,7 @@ def test_get_initial_conditions_generator(sequential: bool):
     # test with one hot encoding
     generator = get_initial_conditions_generator(
         strategy=strategy,
-        transform_specs={"b": CategoricalEncodingEnum.ONE_HOT},
+        transform_specs={"b": OneHotEncoding()},
         ask_options={},
         sequential=sequential,
     )
@@ -1072,7 +1048,7 @@ def test_get_initial_conditions_generator(sequential: bool):
     # test with descriptor encoding
     generator = get_initial_conditions_generator(
         strategy=strategy,
-        transform_specs={"b": CategoricalEncodingEnum.DESCRIPTOR},
+        transform_specs={"b": DescriptorEncoding()},
         ask_options={},
         sequential=sequential,
     )
@@ -1083,10 +1059,10 @@ def test_get_initial_conditions_generator(sequential: bool):
 @pytest.mark.parametrize(
     "objective",
     [
-        (MaximizeSigmoidObjective(w=1, tp=15, steepness=0.5)),
-        (MinimizeSigmoidObjective(w=1, tp=15, steepness=0.5)),
-        (TargetObjective(w=1, target_value=15, steepness=2, tolerance=5)),
-        (MovingMaximizeSigmoidObjective(w=1, tp=-1, steepness=0.5)),
+        (MaximizeSigmoidObjective(tp=15, steepness=0.5)),
+        (MinimizeSigmoidObjective(tp=15, steepness=0.5)),
+        (TargetObjective(target_value=15, steepness=2, tolerance=5)),
+        (MovingMaximizeSigmoidObjective(tp=-1, steepness=0.5)),
     ],
 )
 def test_constrained_objective2botorch(objective):
@@ -1114,7 +1090,7 @@ def test_constrained_objective2botorch(objective):
     )
     if isinstance(objective, MovingMaximizeSigmoidObjective):
         objective2 = MaximizeSigmoidObjective(
-            w=1, tp=x_adapt.max().item() + objective.tp, steepness=objective.steepness
+            tp=x_adapt.max().item() + objective.tp, steepness=objective.steepness
         )
         assert np.allclose(
             objective2.__call__(np.linspace(0, 30, 500), x_adapt=x_adapt.numpy()),
@@ -1171,269 +1147,6 @@ def test_interp1d():
     np.testing.assert_allclose(y_new, ty_new, rtol=1e-6)
 
 
-def test_InterpolateTransform():
-    new_x = torch.from_numpy(np.linspace(0, 60, 200)).to(**tkwargs)
-    with pytest.raises(ValueError, match="Indices are not unique."):
-        InterpolateTransform(
-            idx_x=[0, 1, 2],
-            idx_y=[2, 3, 4],
-            prepend_x=torch.tensor([0]),
-            append_x=torch.tensor([60]),
-            prepend_y=torch.tensor([0]),
-            append_y=torch.tensor([1]),
-            normalize_y=1,
-            new_x=new_x,
-        )
-    t = InterpolateTransform(
-        idx_x=[0, 1, 2],
-        idx_y=[3, 4, 5],
-        prepend_x=torch.tensor([0]),
-        append_x=torch.tensor([60]),
-        prepend_y=torch.tensor([0]),
-        append_y=torch.tensor([1]),
-        normalize_y=torch.tensor(1),
-        new_x=new_x,
-    )
-
-    # test the append and prepend functionality for 2 dim data
-    X = torch.tensor([[10, 40, 55], [10, 20, 55]]).to(**tkwargs)
-    values = torch.tensor([1.0, 2.0]).to(**tkwargs)
-    X_new = t.append(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor([[10, 40, 55, 1, 2], [10, 20, 55, 1, 2]]).to(**tkwargs),
-    )
-
-    X_new = t.prepend(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor(
-            [
-                [
-                    1,
-                    2,
-                    10,
-                    40,
-                    55,
-                ],
-                [1, 2, 10, 20, 55],
-            ],
-        ).to(**tkwargs),
-    )
-
-    values = torch.tensor([1.0]).to(**tkwargs)
-    X_new = t.append(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor([[10, 40, 55, 1], [10, 20, 55, 1]]).to(**tkwargs),
-    )
-
-    X_new = t.prepend(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor([[1, 10, 40, 55], [1, 10, 20, 55]]).to(**tkwargs),
-    )
-
-    values = torch.tensor([]).to(**tkwargs)
-    X_new = t.append(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor([[10, 40, 55], [10, 20, 55]]).to(**tkwargs),
-    )
-
-    X_new = t.prepend(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor([[10, 40, 55], [10, 20, 55]]).to(**tkwargs),
-    )
-
-    # test the append and prepend functionality for 3 dim data
-    X = torch.tensor([[[10, 40, 55], [10, 20, 55]]]).to(**tkwargs)
-    values = torch.tensor([1.0, 2.0]).to(**tkwargs)
-    X_new = t.append(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor([[[10, 40, 55, 1, 2], [10, 20, 55, 1, 2]]]).to(**tkwargs),
-    )
-
-    X_new = t.prepend(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor(
-            [
-                [
-                    1,
-                    2,
-                    10,
-                    40,
-                    55,
-                ],
-                [1, 2, 10, 20, 55],
-            ],
-        ).to(**tkwargs),
-    )
-
-    values = torch.tensor([1.0]).to(**tkwargs)
-    X_new = t.append(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor([[[10, 40, 55, 1], [10, 20, 55, 1]]]).to(**tkwargs),
-    )
-
-    X_new = t.prepend(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor([[[1, 10, 40, 55], [1, 10, 20, 55]]]).to(**tkwargs),
-    )
-
-    values = torch.tensor([]).to(**tkwargs)
-    X_new = t.append(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor([[[10, 40, 55], [10, 20, 55]]]).to(**tkwargs),
-    )
-
-    X_new = t.prepend(X, values)
-    assert torch.allclose(
-        X_new,
-        torch.tensor([[[10, 40, 55], [10, 20, 55]]]).to(**tkwargs),
-    )
-
-    x_new = np.linspace(0, 60, 200)
-    x = np.array([[0.0, 10, 40, 55, 60], [0.0, 10, 20, 55, 60]])
-    y = np.array([[0.0, 0.2, 0.5, 0.75, 1.0], [0.0, 0.2, 0.5, 0.7, 1.0]])
-    y_new = np.array([np.interp(x_new, x[i], y[i]) for i in range(2)])
-
-    tX = torch.tensor([[10, 40, 55, 0.2, 0.5, 0.75], [10, 20, 55, 0.2, 0.5, 0.7]]).to(
-        **tkwargs,
-    )
-    ty_new = t(tX).numpy()
-    np.testing.assert_allclose(y_new, ty_new, rtol=1e-6)
-
-    # test error handling
-    with pytest.raises(
-        ValueError,
-        match="The number of x and y indices must be equal.",
-    ):
-        InterpolateTransform(
-            idx_x=[0, 1, 2],
-            idx_y=[3, 4, 5],
-            prepend_x=torch.tensor([0, 0.1]),
-            append_x=torch.tensor([60]),
-            prepend_y=torch.tensor([0]),
-            append_y=torch.tensor([1]),
-            normalize_y=torch.tensor(1),
-            new_x=new_x,
-        )
-
-    # test without prepend and append
-    t = InterpolateTransform(
-        idx_x=[0, 1, 2, 3, 4],
-        idx_y=[5, 6, 7, 8, 9],
-        prepend_x=torch.tensor([]),
-        append_x=torch.tensor([]),
-        prepend_y=torch.tensor([]),
-        append_y=torch.tensor([]),
-        normalize_y=torch.tensor([1]),
-        new_x=new_x,
-    )
-
-    tX = torch.tensor(
-        [
-            [0, 10, 40, 55, 60, 0, 0.2, 0.5, 0.75, 1],
-            [0, 10, 20, 55, 60, 0, 0.2, 0.5, 0.7, 1],
-        ],
-    ).to(**tkwargs)
-    ty_new = t(tX).numpy()
-    np.testing.assert_allclose(y_new, ty_new, rtol=1e-6)
-
-    # test different prepend and append
-    t = InterpolateTransform(
-        idx_x=[0, 1, 2, 3],
-        idx_y=[4, 5, 6, 7],
-        prepend_x=torch.tensor([0.0]),
-        append_x=torch.tensor([]),
-        prepend_y=torch.tensor([]),
-        append_y=torch.tensor([1.0]),
-        normalize_y=torch.tensor([1.0]),
-        new_x=new_x,
-    )
-
-    tX = torch.tensor(
-        [
-            [10, 40, 55, 60, 0, 0.2, 0.5, 0.75],
-            [
-                10,
-                20,
-                55,
-                60,
-                0,
-                0.2,
-                0.5,
-                0.7,
-            ],
-        ],
-    ).to(**tkwargs)
-    ty_new = t(tX).numpy()
-    np.testing.assert_allclose(y_new, ty_new, rtol=1e-6)
-
-    # test keep original
-    new_x = torch.from_numpy(np.linspace(0, 1, 6)).to(**tkwargs)
-
-    t = InterpolateTransform(
-        idx_x=[0, 1, 2, 3, 4],
-        idx_y=[5, 6, 7, 8, 9],
-        prepend_x=torch.tensor([]),
-        append_x=torch.tensor([]),
-        prepend_y=torch.tensor([]),
-        append_y=torch.tensor([]),
-        normalize_y=torch.tensor(100.0),
-        normalize_x=True,
-        new_x=new_x,
-        keep_original=True,
-    )
-
-    tX = torch.tensor(
-        [
-            [0, 10, 40, 55, 60, 0, 25, 50, 75, 100],
-            [0, 10, 20, 55, 60, 0, 25, 50, 75, 100],
-        ],
-    ).to(**tkwargs)
-
-    ty_new = t(tX).numpy()
-    num_points = len(new_x)  # added because of ruff not liking len(new_x) directly
-    np.testing.assert_allclose(
-        tX.numpy(),
-        ty_new[:, num_points:],
-        rtol=1e-6,
-    )
-
-
-# testing normalize y and normalize_x
-new_x = torch.from_numpy(np.linspace(0, 1, 6)).to(**tkwargs)
-
-t = InterpolateTransform(
-    idx_x=[0, 1, 2, 3],
-    idx_y=[4, 5, 6, 7],
-    prepend_x=torch.tensor([0]),
-    append_x=torch.tensor([100]),
-    prepend_y=torch.tensor([0]),
-    append_y=torch.tensor([100]),
-    normalize_y=torch.tensor(100),
-    normalize_x=True,
-    new_x=new_x,
-)
-
-X = torch.tensor(
-    [[20, 40, 60, 80, 20, 40, 60, 80], [20, 40, 60, 80, 20, 40, 60, 80]]
-).to(**tkwargs)
-new_y = t.transform(X)
-assert torch.allclose(
-    new_y,
-    new_x,
-)
-
-
 @pytest.mark.parametrize(
     "feature, transform, expected_encoding",
     [
@@ -1442,25 +1155,27 @@ assert torch.allclose(
                 key="a",
                 categories=["a", "b", "c"],
             ),
-            CategoricalEncodingEnum.ONE_HOT,
+            OneHotEncoding(),
             torch.tensor([[1, 0, 0], [0, 1, 0], [0, 0, 1]]).to(**tkwargs),
         ),
         (
-            CategoricalDescriptorInput(
+            CategoricalInput(
                 key="a",
                 categories=["a", "b", "c"],
-                descriptors=["oscar", "wilde"],
-                values=[[1, 2], [3, 4], [5, 6]],
+                descriptors=Descriptors(
+                    columns={"oscar": [1, 3, 5], "wilde": [2, 4, 6]}
+                ),
             ),
-            CategoricalEncodingEnum.DESCRIPTOR,
+            DescriptorEncoding(),
             torch.tensor([[1, 2], [3, 4], [5, 6]]).to(**tkwargs),
         ),
         (
-            CategoricalMolecularInput(
+            CategoricalInput(
                 key="a",
                 categories=["CC", "CCC"],
+                descriptors=Descriptors(structure=["CC", "CCC"]),
             ),
-            CategoricalEncodingEnum.ONE_HOT,
+            OneHotEncoding(),
             torch.tensor([[1, 0], [0, 1]]).to(**tkwargs),
         ),
     ],
@@ -1474,10 +1189,14 @@ def test_get_categorical_encoder(feature, transform, expected_encoding):
 
 @pytest.mark.skipif(not RDKIT_AVAILABLE, reason="requires rdkit")
 def test_get_categorical_encoder_molecular():
-    feat = CategoricalMolecularInput(key="m", categories=["CC", "CCC"])
-    transform = Fingerprints(filter_descriptors=False)
+    feat = CategoricalInput(
+        key="m",
+        categories=["CC", "CCC"],
+        descriptors=Descriptors(structure=["CC", "CCC"]),
+    )
+    transform = DescriptorEncoding(columns=[], generators=[Fingerprints()])
     expected_encoding = torch.from_numpy(
-        feat.to_descriptor_encoding(transform, pd.Series(feat.categories)).values
+        transform.encode(feat, pd.Series(feat.categories)).values
     ).to(**tkwargs)
     encoder = get_categorical_encoder(feat, transform)
     assert isinstance(encoder, Encoder)
@@ -1494,8 +1213,8 @@ def test_get_NumericToCategorical_input_transform():
         ]
     )
     transform_specs = {
-        "x2": CategoricalEncodingEnum.ONE_HOT,
-        "x3": CategoricalEncodingEnum.ONE_HOT,
+        "x2": OneHotEncoding(),
+        "x3": OneHotEncoding(),
     }
     transform = get_NumericToCategorical_input_transform(inputs, transform_specs)
     assert isinstance(transform, NumericToCategoricalEncoding)
@@ -1503,8 +1222,8 @@ def test_get_NumericToCategorical_input_transform():
     assert len(transform.encoders) == 2
     assert list(transform.encoders.keys()) == [1, 2]
     transform_specs = {
-        "x2": CategoricalEncodingEnum.ORDINAL,
-        "x3": CategoricalEncodingEnum.ONE_HOT,
+        "x2": OrdinalEncoding(),
+        "x3": OneHotEncoding(),
     }
     transform = get_NumericToCategorical_input_transform(inputs, transform_specs)
     assert isinstance(transform, NumericToCategoricalEncoding)
@@ -1512,8 +1231,8 @@ def test_get_NumericToCategorical_input_transform():
     assert len(transform.encoders) == 1
     assert list(transform.encoders.keys()) == [2]
     transform_specs = {
-        "x2": CategoricalEncodingEnum.ORDINAL,
-        "x3": CategoricalEncodingEnum.ORDINAL,
+        "x2": OrdinalEncoding(),
+        "x3": OrdinalEncoding(),
     }
     transform = get_NumericToCategorical_input_transform(inputs, transform_specs)
     assert transform is None

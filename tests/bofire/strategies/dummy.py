@@ -18,6 +18,7 @@ from bofire.data_models.objectives.api import (
     MinimizeObjective,
     Objective,
 )
+from bofire.data_models.strategies.convergence_criteria.api import ConvergenceCriterion
 from bofire.strategies.api import BotorchStrategy, PredictiveStrategy, Strategy
 
 
@@ -41,6 +42,13 @@ class DummyStrategyDataModel(data_models.BotorchStrategy):
             MinimizeObjective,
         ]
 
+    @classmethod
+    def is_criterion_implemented(cls, my_type: Type[ConvergenceCriterion]) -> bool:
+        return (
+            my_type.is_applicable_to_singleobjective()
+            or my_type.is_applicable_to_multiobjective()
+        )
+
 
 class DummyStrategy(Strategy):
     def __init__(
@@ -63,6 +71,7 @@ class DummyStrategy(Strategy):
     def _ask(  # type: ignore
         self,
         candidate_count: int,
+        progress_callback=None,
     ) -> Tuple[pd.DataFrame, List[dict]]:
         raise NotImplementedError(
             f"{inspect.stack()[0][3]} not implemented for {self.__class__.__name__}",
@@ -108,6 +117,13 @@ class DummyPredictiveStrategyDataModel(data_models.PredictiveStrategy):
             MinimizeObjective,
         ]
 
+    @classmethod
+    def is_criterion_implemented(cls, my_type: Type[ConvergenceCriterion]) -> bool:
+        return (
+            my_type.is_applicable_to_singleobjective()
+            or my_type.is_applicable_to_multiobjective()
+        )
+
 
 class DummyPredictiveStrategy(PredictiveStrategy):
     def __init__(
@@ -139,6 +155,7 @@ class DummyPredictiveStrategy(PredictiveStrategy):
     def _ask(  # type: ignore
         self,
         candidate_count: int,
+        progress_callback=None,
     ) -> Tuple[pd.DataFrame, List[dict]]:
         raise NotImplementedError(
             f"{inspect.stack()[0][3]} not implemented for {self.__class__.__name__}",
@@ -188,6 +205,7 @@ class DummyBotorchPredictiveStrategy(BotorchStrategy):
     def _ask(  # type: ignore
         self,
         candidate_count: int,
+        progress_callback=None,
     ) -> Tuple[pd.DataFrame, List[dict]]:
         raise NotImplementedError(
             f"{inspect.stack()[0][3]} not implemented for {self.__class__.__name__}",

@@ -35,7 +35,11 @@ from io import StringIO
 from bofire.benchmarks.data.photoswitches import EXPERIMENTS
 from bofire.benchmarks.LookupTableBenchmark import LookupTableBenchmark
 from bofire.data_models.domain.api import Domain
-from bofire.data_models.features.api import CategoricalMolecularInput, ContinuousOutput
+from bofire.data_models.features.api import (
+    CategoricalInput,
+    ContinuousOutput,
+    Descriptors,
+)
 from bofire.data_models.objectives.api import MaximizeObjective
 
 INPUT_KEY = "Molecule"
@@ -48,12 +52,15 @@ all_experiments = all_experiments.loc[all_experiments[OUTPUT_KEY].notnull()]
 
 domain = Domain.from_lists(
     inputs=[
-        CategoricalMolecularInput(
+        CategoricalInput(
             key=INPUT_KEY,
             categories=all_experiments[INPUT_KEY].to_list(),
+            descriptors=Descriptors(
+                structure=all_experiments[INPUT_KEY].to_list()
+            ),
         ),
     ],
-    outputs=[ContinuousOutput(key=OUTPUT_KEY, objective=MaximizeObjective(w=1.0))],
+    outputs=[ContinuousOutput(key=OUTPUT_KEY, objective=MaximizeObjective())],
 )
 domain.context = "Find molecules with high E isomer pi-pi* wavelength."
 
@@ -76,7 +83,7 @@ from bofire.data_models.strategies.api import LLMStrategy as LLMStrategyDataMode
 
 strategy_dm = LLMStrategyDataModel(
     domain=domain,
-    llm=AnthropicLLMProvider(model="claude-sonnet-4-5"),
+    llm=AnthropicLLMProvider(model="claude-sonnet-5-5"),
     model_settings={"thinking": "medium"},
     n_recent_experiments=10,
     n_top_experiments=10,
